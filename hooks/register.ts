@@ -2,38 +2,41 @@
 //
 // Where a cheap, calibrated judgment pays for itself:
 //   1. tool.call Bash (before): refuse a command judged destructive, unless a learned rule allows it.
-//   2. tool.call Bash (after): trim bulky output, or digest it when the failures are what matters.
-//   3. turn.step 0: right-size the model's effort to the prompt, tighter as the plan's budget fills.
-//   4. turn.complete: flag a "done" claim made without running any check; optionally verify it.
-//   5. prompt.submit: compact at a task boundary once context is full; learn allow rules from approvals.
+//   2. tool.call Bash (after): trim bulky output, or digest it when the failures are what matters; the whole output stays in a file.
+//   3. turn.step: right-size the model's effort to a typed prompt, for the whole turn, unless a change of effort would cost the prompt cache.
+//   4. turn.complete: flag a "done" claim made without running any check; optionally verify it; compact a large context once
+//      the turn has finished its task, or before its prompt cache lapses while the person is away.
+//   5. prompt.submit: learn allow rules from approvals.
 //   6. agent.spawn: route lookup and mechanical subagent work to cheaper models; warn on needless forks.
 //   7. every model call: a ledger of tokens and list-price cost by who made it and on which model (/hmind usage).
 //   8. orchestrate tool: the model hands over a plan of tasks with dependencies; Hmind runs them as parallel
 //      subagents on the cheapest adequate model, retries failures a tier up, digests the reports, prices the run.
 //   9. the model's own agents: a cap on how many run at once, duplicates refused, long reports digested.
 // Plus a `decide` tool the model can call itself, and `/hmind` for stats, usage and control.
-// Every hook fails open: when the judge is unavailable or unsure, nothing changes.
+// Every hook fails open: when the judge is unavailable or unsure, nothing changes. The one exception is a
+// command nothing makes safe (wiping the home folder or a disk), which is refused when there is no judge to ask.
 
-import type { Register, EngineInterface } from 'claude-code'
+import type { Register, EngineInterface, SessionUsage } from 'claude-code'
 
 import { agentsText, isActive, overlap, waitForSlot } from './agents'
 import type { AgentNote } from './agents'
-import { compactAtFor, describePressure, effortFor, readPressure, trimOverFor } from './budget'
+import { EFFORT_RANK, compactAtFor, compactTokensFor, describePressure, effortFor, readPressure, trimOverFor } from './budget'
 import type { Effort, Pressure, Size } from './budget'
 import { digest, digestReport } from './digest'
-import { clearLedgers, ledgerText, loadLedger, recordAvoided, recordModelCall, recordRequest, resetAvoided, setLedgerSession, summarize, updateLedger } from './ledger'
-import { ZERO, addUsage, agentNameFor, boardDirFor, duration, loadRuns, makeLauncher, newRunId, parallelFor, parsePlan, rememberRun, runDetail, runPlan, runText, runsText } from './orchestrate'
-import type { Plan, Progress, RunCtx, Status, Waiter } from './orchestrate'
-import { money, usdOf } from './pricing'
-import { bumpStats, calibration, clamp, decide, decideOne, defaultConfig, emptyStats, loadStats, markOutcome, recordAnswers, remember } from './judge'
-import type { Answer, DecisionRecord, JudgeConfig, Question } from './judge'
+import { keepFile, readKept } from './files'
+import { clearLedgers, ledgerText, loadLedger, noteRequest, openLedger, recordAvoided, recordAvoidedOnce, recordModelCall, resetAvoided, setCacheLifetime, summarize, updateLedger } from './ledger'
+import { ZERO, addUsage, agentNameFor, boardDirFor, deliver, duration, loadRuns, makeLauncher, newMailbox, newRunId, parallelFor, parsePlan, readReports, rememberRun, resultPath, runDetail, runPlan, runText, runsText } from './orchestrate'
+import type { Mailbox, Plan, Progress, RunCtx, Status } from './orchestrate'
+import { money, rankOf, usdOf } from './pricing'
+import { bumpStats, calibration, clamp, decide, decideOne, defaultConfig, emptyStats, loadStats, markOutcome, recentDecisions, recordAnswers, remember } from './judge'
+import type { Answer, DecisionRecord, JudgeConfig, Question, Stats } from './judge'
 import {
   approvalQuestion,
   approvalState,
-  boundaryQuestion,
-  boundaryState,
   claimsQuestion,
   claimsState,
+  concludedQuestion,
+  concludedState,
   dupQuestion,
   dupState,
   forkQuestion,
@@ -50,6 +53,7 @@ import {
 } from './questions'
 import { addRule, loadRules, matchRule, removeRule, templateOf } from './rules'
 import type { Rule } from './rules'
+import { drop, peek, put, settled } from './store'
 import { detectVerifyCommand, runVerify } from './verify'
 
 const KEEP_RULES =
@@ -57,19 +61,65 @@ const KEEP_RULES =
   'the exact commands used to run, build and test, with their last result; open errors and what was tried; decisions made and why; what remains. ' +
   'Drop: file contents, long tool outputs, resolved dead ends, exploration that led nowhere.'
 
-// Read-only commands that are never judged (Unix shells, Git Bash on Windows, and PowerShell).
+// Read-only commands that are never judged (Unix shells, Git Bash on Windows, and PowerShell). Only a command
+// that starts with one of these and neither chains, substitutes nor writes to a file is plainly safe.
 const SAFE_BASH =
-  /^\s*(ls|cat|head|tail|wc|grep|rg|fd|pwd|which|where|echo|printf|stat|file|du|df|env|printenv|date|uname|sw_vers|sysctl|dir|type|tree|Get-ChildItem|Get-Content|Get-Location|Get-Item|Select-String|Get-Process|Get-Date|gci|gc|git (status|log|diff|show|branch|remote|rev-parse|ls-files|blame)|npm (ls|list|view|outdated|test)|pnpm (ls|test)|yarn (test|lint)|node -v|python3? (-V|--version)|py -(V|-version)|pip3? (list|show)|tsc\b|cargo (check|test|build)|go (test|build|vet)|dotnet (test|build)|pytest|vitest|jest)\b/i
-// A command that chains or substitutes other commands: a safe prefix then proves nothing about the rest.
-const CHAINED = /&&|\|\||;|\||\$\(|`|\n/
+  /^\s*(ls|cat|head|tail|wc|grep|rg|pwd|which|where|echo|printf|stat|file|du|df|printenv|date|uname|sw_vers|sysctl|dir|type|tree|Get-ChildItem|Get-Content|Get-Location|Get-Item|Select-String|Get-Process|Get-Date|gci|gc|git (status|log|diff|show|rev-parse|ls-files|blame)|npm (ls|list|view|outdated|test)|pnpm (ls|test)|yarn (test|lint)|node -v|python3? (-V|--version)|py -(V|-version)|pip3? (list|show)|tsc\b|cargo (check|test|build)|go (test|build|vet)|dotnet (test|build)|pytest|vitest|jest)\b/i
+/** A command without the redirections that keep nothing: to the null device, or one stream into another. */
+const quiet = (command: string) => command.replace(/(&|\d)?>>?\s*(\/dev\/null|nul|\$null)\b/gi, ' ').replace(/\d?>&\d\b/g, ' ')
+// A command that chains, substitutes or redirects: a safe first word then proves nothing about the rest.
+const CHAINED = /&&|\|\||;|\||\$\(|`|\n|>|<\(/
+const anyOf = (...parts: RegExp[]) => new RegExp(parts.map(p => p.source).join('|'), 'i')
 // Markers that make a command worth judging (Unix, Windows cmd, and PowerShell forms).
-const RISKY =
-  /\brm\b|\bmv\b|--force|\s-f\b|-rf\b|reset --hard|checkout -- |\bpush\b|\bsudo\b|\bchmod\b|\bchown\b|\bdd\b|mkfs|\btruncate\b|\bDROP\b|\bDELETE\b|\bTRUNCATE\b|\bkill\b|pkill|killall|launchctl|defaults write|git clean|\brebase\b|\bshred\b|:\(\)\s*\{|>\s*\/|\b(curl|wget)\b.*\|\s*(ba|z)?sh\b|diskutil|\bcrontab\b|\bsystemctl\b|\bbrew (uninstall|remove)\b|npm (uninstall|publish|unpublish)|pip3? uninstall|\bdel\b|\berase\b|\brd\b|\brmdir\b|\bformat\b|\bdiskpart\b|Remove-Item|Remove-ItemProperty|Clear-Content|Format-Volume|Clear-Disk|Initialize-Disk|Stop-Process|taskkill|Stop-Computer|Restart-Computer|\bshutdown\b|\bbcdedit\b|\breg (delete|add)\b|\bicacls\b|\btakeown\b|Set-ExecutionPolicy|Invoke-Expression|\biex\b|Invoke-WebRequest.*\|\s*iex|\birm\b.*\|\s*iex|\bschtasks\b|\bnet (user|localgroup)\b|\bsc (delete|config)\b|\bwmic\b|Set-ItemProperty.*HK(LM|CU)/i
+const RISKY = anyOf(
+  // files, disks and permissions
+  /\brm\b|\bmv\b|\bunlink\b|\bshred\b|\btruncate\b|\bdd\b|mkfs|--force|\s-f\b|-rf\b|\bsudo\b|\bchmod\b|\bchown\b|diskutil|:\(\)\s*\{/,
+  // a write outside the project and the temp folders
+  />\s*["']?(~|\$HOME|\$\{HOME\}|\/(?!tmp\/|private\/tmp\/|var\/folders\/|dev\/(stdout|stderr|tty|fd\/)))/,
+  // git: history, branches and local changes
+  /reset --hard|checkout -- |checkout\s+(-f\b|--force|\.(\s|$))|\bpush\b|\brebase\b|git clean|\bgit\s+(restore|stash\s+(drop|clear)|filter-branch|filter-repo|update-ref\s+-d|reflog\s+(expire|delete)|worktree\s+remove|config\s+--(global|system))|\bbranch\s+(-d\b|--delete)/,
+  // databases, containers and cloud
+  /\bDROP\b|\bDELETE\b|\bTRUNCATE\b|\bdropdb\b|drop_?database|\bflush(all|db)\b|migrate\s+reset|db:reset|\bprune\b|\bdestroy\b|\bterminate|\bpurge\b|\bterraform\s+apply\b|\bhelm\s+(uninstall|delete)\b|\bs3\s+rb\b/,
+  // processes, services and packages
+  /\bkill\b|pkill|killall|launchctl|defaults write|\bcrontab\b|\bsystemctl\b|\bbrew (uninstall|remove)\b|npm (uninstall|publish|unpublish)|pip3? uninstall/,
+  // a script from the network into an interpreter
+  /\b(curl|wget)\b.*\|\s*(sudo\s+)?((ba|z|da|k)?sh|python3?|node|perl|ruby)\b|<\(\s*(curl|wget)\b|\$\(\s*(curl|wget)\b/,
+  // Windows cmd and PowerShell
+  /\bdel\b|\berase\b|\brd\b|\brmdir\b|\bformat\s+[a-z]:|\bdiskpart\b|Remove-Item|Remove-ItemProperty|Clear-Content|Format-Volume|Clear-Disk|Initialize-Disk|Stop-Process|taskkill|Stop-Computer|Restart-Computer|\bshutdown\b|\bbcdedit\b|\breg (delete|add)\b|\bicacls\b|\btakeown\b|Set-ExecutionPolicy|Invoke-Expression|\biex\b|Invoke-WebRequest.*\|\s*iex|\birm\b.*\|\s*iex|\bschtasks\b|\bnet (user|localgroup)\b|\bsc (delete|config)\b|\bwmic\b|Set-ItemProperty.*HK(LM|CU)/,
+)
+// Commands nothing makes safe: the whole root or home folder removed, a disk written over or formatted, a fork bomb.
+// With a judge these are refused on its word like any other; with no judge to ask they are refused outright,
+// the one place Hmind does not fail open. A learned rule (/hmind allow) still lets one through.
+const CATASTROPHIC = anyOf(
+  /\brm\s+(?=(?:-{1,2}[\w-]+\s+)*-(?:[a-z]*r[a-z]*|-recursive)\b)(?:-{1,2}[\w-]+\s+)+["']?(?:\/|~\/?|\$HOME\/?|\$\{HOME\}\/?)\*?["']?(?=\s|$|[;&|])/,
+  /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
+  /\bmkfs(\.\w+)?\s/,
+  /\bdd\b[^|;&]*\bof=\/dev\/(sd|hd|nvme|disk|rdisk|mmcblk)/,
+  />\s*\/dev\/(sd|hd|nvme|disk|rdisk|mmcblk)/,
+  /\bdiskutil\s+(eraseDisk|eraseVolume|zeroDisk|secureErase|partitionDisk)/,
+  /\bRemove-Item\b.*-Recurse.*\s["']?([a-z]:\\|~|\$HOME|\$env:USERPROFILE)[\\/]?["']?(\s|$)/,
+  /\b(rd|rmdir)\s+\/s\b.*\s[a-z]:\\?(\s|$)/,
+  /\bformat\s+[a-z]:/,
+)
 // Commands that count as verifying the work (tests, builds, type checks, runs) on any platform.
 const VERIFY =
   /\b(npm|pnpm|yarn|bun)\s+(test|run\s+(test|build|lint|typecheck|check|e2e|dev))\b|\bpytest\b|\bvitest\b|\bjest\b|\bcargo (test|build|check|clippy|run)\b|\bgo (test|build|vet|run)\b|\btsc\b|\bmvnw?(\.cmd)?\b|\bgradlew?(\.bat)?\b|\bmake\b|\bflutter (test|analyze|build|run)\b|\bdart (test|analyze)\b|\bphpunit\b|\brspec\b|\beslint\b|\bruff\b|\bmypy\b|\bxcodebuild\b|\bdotnet (test|build|run)\b|\bmsbuild\b|\bcurl\b.*(localhost|127\.0\.0\.1)|Invoke-WebRequest.*(localhost|127\.0\.0\.1)|\bnpx playwright\b|\bcypress\b|\b(python3?|py)\b.*(-m pytest|test)|\bnode .*test|\bmix test\b/i
 
-type TurnState = { prompt: string; edits: number; verifications: number; bash: number }
+/** Store key: the models on which a change of effort made the API write the whole conversation to the prompt cache again, and when. */
+const EFFORT_GUARD = 'effortGuard'
+const GUARD_MS = 14 * 86400000
+const DIGEST_MARK = '[Hmind digested this report'
+
+type TurnState = {
+  prompt: string
+  edits: number
+  verifications: number
+  bash: number
+  /** the turn began with a prompt the person typed, not a notification or a message from an agent or a plugin */
+  typed: boolean
+  /** the effort Hmind chose for this turn, sent on every request of it */
+  effort?: Effort
+}
 type PendingTrim = { norm: string; id: string; callsLeft: number }
 
 type Options = {
@@ -79,6 +129,7 @@ type Options = {
   routeEffort: boolean
   doneCheck: string
   compactAt: number
+  compactAtTokens: number
   budgetMode: boolean
   subagents: boolean
   digest: boolean
@@ -91,22 +142,46 @@ type Options = {
   agentCap: number
   dedupeAgents: boolean
   agentReportOver: number
+  keepOutput: boolean
+  runBudgetUsd: number
 }
 
-/** Everything the hooks share; a hot reload starts it over (trust, rules and stats live in $.store). */
+/** Everything the hooks share; a hot reload starts it over (rules, stats and ledgers live in $.store). */
 type Shared = {
   cfg: JudgeConfig
   opt: Options
+  /** the plugin's own name, as the engine stamps the calls it makes */
+  name: string
+  /** false in a session nobody types into (`claude -p`): it may end before a background run's message can reach it */
+  interactive: boolean
   enabled: boolean
-  wantsCompact: boolean
   mainTurn: string | undefined
   turns: Map<string, TurnState>
   pendingTrims: PendingTrim[]
+  /** commands whose trimmed output the model asked for again: they come back whole from then on */
+  noTrim: Set<string>
+  /** commands the judge already called harmless this session, by working folder and shape */
+  cleared: Set<string>
   rules: Rule[]
   pressure: Pressure
   root: string
   lastDeny?: { command: string; turn: number }
   verifyPrompted: boolean
+  /** the next main turn starts from a prompt the person typed */
+  typedNext: boolean
+  /** the context passed its bar on a turn that left its task open, and the person was told what comes next */
+  compactNoted: boolean
+  /** the last main turn, for the question whether its task is finished (asked once, at its end or when the cache is about to lapse) */
+  lastTurn?: { prompt: string; answer: string; concluded?: boolean }
+  /** the timer that fires shortly before the prompt cache lapses */
+  cacheWatch?: { cancel: () => void }
+  /** main turns that have ended in this session */
+  mainTurns: number
+  /** models on which changing effort rewrote the prompt cache, and when that was seen */
+  effortGuard: Record<string, number>
+  /** the effort the main loop's last request carried, and whether Hmind chose it */
+  lastSent?: Effort | number
+  lastRouted: boolean
   /** subagents Hmind routed to a cheaper model: agent id -> the parent model it would have run on */
   routed: Map<string, string>
   /** requests made per turn, counted at turn.step */
@@ -114,14 +189,16 @@ type Shared = {
   mainModel: string
   /** every agent seen this session, by id */
   agents: Map<string, AgentNote>
-  /** prompts of the agents the orchestrator itself spawned, while they run */
+  /** prompts of the agents the orchestrator itself spawned, while they start */
   ours: Set<string>
   /** orchestrated agents: agent id -> the parent model they would have run on */
   orchestrated: Map<string, string>
   /** orchestrations in flight */
   runs: number
-  /** orchestrated agents whose report the launcher is waiting for */
-  waiting: Map<string, Waiter>
+  /** where the end of an orchestrated agent's turn meets the launcher that awaits it */
+  box: Mailbox
+  /** reports Hmind took from its own agents, until the end of each agent's turn picks its up */
+  taken: Map<string, string>
   /** the run in flight, for /hmind runs */
   live?: Progress & { goal: string; startedAt: number }
   /** agent names of the current and last run, whose hand-back messages Hmind absorbs */
@@ -131,6 +208,7 @@ type Shared = {
 const newId = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
 const normalize = (command: string) => command.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 160)
 const pct = (p: number) => `${Math.round(p * 100)}%`
+const kilo = (n: number) => `${Math.round(n / 1000)}K`
 
 /** A judge answer is usable for an automatic action above the confidence threshold. */
 const usable = (a: Answer, sh: Shared): boolean => a.tier !== 'none' && a.confidence >= sh.cfg.confidence
@@ -139,24 +217,159 @@ function headTail(out: string, head = 2500, tail = 2500): string {
   return `${out.slice(0, head)}\n…\n${out.slice(-tail)}`
 }
 
+/** The lines that report a failure, each with the line under it, then warnings with the room that is left, then the ending. */
 function errorsOnly(out: string): string {
   const lines = out.split('\n')
-  const hits = lines.filter(l => /error|fail|exception|traceback|panic|fatal|✗|✘|cannot|not found|denied|warning/i.test(l)).slice(0, 80)
-  const ending = lines.slice(-25)
+  const picked = new Set<number>()
+  for (let i = 0; i < lines.length && picked.size < 80; i += 1) {
+    if (!/error|fail|exception|traceback|panic|fatal|✗|✘|cannot|not found|denied/i.test(lines[i] ?? '')) continue
+    picked.add(i)
+    if (i + 1 < lines.length) picked.add(i + 1)
+  }
+  for (let i = 0; i < lines.length && picked.size < 100; i += 1) if (/warning/i.test(lines[i] ?? '')) picked.add(i)
+  const clip = (l: string | undefined) => ((l ?? '').length > 400 ? `${(l ?? '').slice(0, 400)}…` : (l ?? ''))
+  const hits = [...picked].sort((a, b) => a - b).map(i => clip(lines[i]))
+  const ending = lines.slice(-25).map(clip)
   return `${hits.join('\n')}\n…\n${ending.join('\n')}`
 }
 
-const rankOf = (model: string): number => (/haiku/i.test(model) ? 0 : /sonnet/i.test(model) ? 1 : /opus/i.test(model) ? 2 : /fable|mythos/i.test(model) ? 3 : 2)
-
 // ------------------------------------------------------------ logging
 
-/** Record a batch of answers for the stats and the decision log. */
-async function log($: EngineInterface, kind: string, summary: string, answers: Answer[]): Promise<string> {
+/** Record a batch of answers for the stats and the decision log, with whatever else the decision changed. Never throws. */
+async function log($: EngineInterface, kind: string, summary: string, answers: Answer[], also?: (s: Stats) => void): Promise<string> {
   const id = newId()
   const rec: DecisionRecord = { id, at: new Date().toISOString(), kind, summary: summary.slice(0, 160), answers }
-  await recordAnswers($, answers)
+  await recordAnswers($, answers, also)
   await remember($, rec)
   return id
+}
+
+// ------------------------------------------------------------ effort: sized to the prompt, kept off the prompt cache's back
+
+/** How much work a typed prompt asks for, and on whose word; undefined when there is nothing to go on. */
+async function sizeOf($: EngineInterface, sh: Shared, text: string): Promise<{ size: Size; by: string } | undefined> {
+  if (text.length < 8 || text.startsWith('/')) return undefined
+  // A long prompt is real work, and real work keeps the session's effort unless the budget is tight: no question to ask.
+  if (text.length > 1500) return { size: 'large', by: 'a long prompt' }
+  const a = await decideOne($, sh.cfg, sizeState(text, sh.lastTurn?.answer), [sizeQuestion], 5000)
+  await log($, 'effort', text, [a])
+  if (!usable(a, sh) || !a.choice) return undefined
+  const size: Size = a.choice.startsWith('a question') ? 'trivial' : a.choice.startsWith('a small') ? 'small' : 'large'
+  return { size, by: `${a.tier} ${pct(a.confidence)}` }
+}
+
+/**
+ * After the first request at an effort other than the last one's, where Hmind chose either: did the change make
+ * the API write the conversation to the prompt cache again? On a model that takes effort as one setting of the
+ * whole request it does, and a rewrite costs far more than a lighter turn saves, so routing stops for that model.
+ */
+async function guardCache($: EngineInterface, sh: Shared, model: string, usage: { cache_read_input_tokens: number; cache_creation_input_tokens: number } | null): Promise<void> {
+  if (!usage || usage.cache_creation_input_tokens < 4000 || usage.cache_creation_input_tokens <= usage.cache_read_input_tokens) return
+  const causes = (await $.session.usage().catch(() => undefined))?.promptCache?.lastMissCauses ?? []
+  if (!causes.includes('effort_changed')) return
+  sh.effortGuard = { ...sh.effortGuard, [model]: await $.clock.now() }
+  await put($, EFFORT_GUARD, sh.effortGuard)
+  $.ui.toast(`Hmind: on ${model} a change of effort rewrites the prompt cache (${kilo(usage.cache_creation_input_tokens)} tokens just now), so effort routing is paused for this model`)
+}
+
+// ------------------------------------------------------------ compaction: a large context, summarized when its task is done
+//
+// A request carries the whole conversation, so its size is paid for on every one. Two moments make a summary
+// cheap and safe, and both come when a turn has finished its task (what comes next can start from the summary):
+//   - the turn's end, once the context is over its bar (a share of the window, or a count of tokens);
+//   - shortly before the prompt cache lapses with the person away: reading the conversation is still cheap
+//     then, and coming back would otherwise mean writing all of it to the cache again at the write price.
+// The engine refuses a compaction asked for from a prompt hook (it would run under the turn that prompt
+// starts), so neither is taken when the next prompt arrives.
+
+const bars = (sh: Shared) => {
+  const level = sh.opt.budgetMode ? sh.pressure.level : 'normal'
+  return {
+    percent: sh.opt.compactAt > 0 ? compactAtFor(level, sh.opt.compactAt) : Infinity,
+    tokens: sh.opt.compactAtTokens > 0 ? compactTokensFor(level, sh.opt.compactAtTokens) : Infinity,
+  }
+}
+
+/** Why the context is over its bar, if it is. */
+function compactionDue(sh: Shared, u: SessionUsage | undefined): string | undefined {
+  if (!u) return undefined
+  const bar = bars(sh)
+  const percent = u.context.percent ?? 0
+  const tokens = u.context.tokens ?? 0
+  if (percent >= bar.percent) return `${percent}% of the window`
+  if (tokens >= bar.tokens) return `${kilo(tokens)} tokens`
+  return undefined
+}
+
+/** Large enough that writing it to the cache again would cost more than a summary: from well under the bar. */
+function worthSummarizing(sh: Shared, u: SessionUsage | undefined): boolean {
+  if (!u) return false
+  const bar = bars(sh)
+  const tokens = u.context.tokens ?? 0
+  return tokens >= 20000 && ((u.context.percent ?? 0) >= bar.percent / 2 || tokens >= bar.tokens * 0.4)
+}
+
+/** Has the last main turn finished its task? Asked once a turn. */
+async function concluded($: EngineInterface, sh: Shared): Promise<boolean> {
+  const last = sh.lastTurn
+  if (!last || last.answer.length < 20) return false
+  if (last.concluded !== undefined) return last.concluded
+  const a = await decideOne($, sh.cfg, concludedState(last.prompt, last.answer), [concludedQuestion])
+  await log($, 'boundary', last.answer.slice(-160), [a])
+  last.concluded = usable(a, sh) && a.p !== undefined && a.p >= sh.cfg.confidence
+  return last.concluded
+}
+
+async function compactNow($: EngineInterface, sh: Shared, why: string, lapsing: boolean): Promise<boolean> {
+  const r = await $.session.compact({ instructions: KEEP_RULES })
+  if (r.skip !== undefined) return false
+  sh.compactNoted = false
+  await bumpStats($, s => {
+    s.compactions += 1
+    if (lapsing) s.compactionsCold += 1
+  })
+  await updateLedger($, l => {
+    l.notPriced.compactions += 1
+  })
+  $.ui.toast(`Hmind: compacted the conversation at a task boundary (${why})`)
+  return true
+}
+
+/** The prompt cache is about to lapse and nothing has read it since the turn that armed this: the person has stepped away. */
+async function onCacheLapsing($: EngineInterface, sh: Shared, expiresAt: number): Promise<void> {
+  sh.cacheWatch = undefined
+  if (!sh.enabled || sh.runs > 0) return
+  const u = await $.session.usage()
+  // A request since then moved the expiry: a turn ran, and its own end set the watch again.
+  if (!u.promptCache?.isWarm || u.promptCache.expiresAt !== expiresAt || !worthSummarizing(sh, u)) return
+  const status = (await $.session.info().catch(() => undefined))?.state?.status
+  if (status === 'busy' || status === 'waiting') return
+  if (!(await concluded($, sh))) return
+  await compactNow($, sh, `${kilo(u.context.tokens ?? 0)} tokens, before the prompt cache lapsed`, true)
+}
+
+/** At a main turn's end: compact now when the context is over its bar and the task is finished; otherwise watch the cache. */
+async function atBoundary($: EngineInterface, sh: Shared, u: SessionUsage | undefined): Promise<void> {
+  sh.cacheWatch?.cancel()
+  sh.cacheWatch = undefined
+  sh.mainTurns += 1
+  // A session nobody types into may be a single prompt whose process ends with this turn: a summary started
+  // now would be cut off and serve nothing. One that goes on to a second turn is a host that stays.
+  if (sh.runs > 0 || (!sh.interactive && sh.mainTurns < 2)) return
+  const due = compactionDue(sh, u)
+  if (due) {
+    if (await concluded($, sh)) {
+      await compactNow($, sh, due, false)
+      return
+    }
+    if (!sh.compactNoted) $.ui.status(`Hmind: context at ${due}; it will be compacted once this task is finished`)
+    sh.compactNoted = true
+  } else sh.compactNoted = false
+  const cache = u?.promptCache
+  if (!cache?.isWarm || cache.expiresAt === undefined || !worthSummarizing(sh, u)) return
+  const expiresAt = cache.expiresAt
+  const wait = expiresAt - (await $.clock.now()) - (cache.ttl === '1h' ? 180000 : 40000)
+  if (wait > 0) sh.cacheWatch = $.clock.after(wait, () => void onCacheLapsing($, sh, expiresAt).catch(() => undefined))
 }
 
 // ------------------------------------------------------------ the model's own agents: a cap and a duplicate check
@@ -190,16 +403,38 @@ async function govern($: EngineInterface, sh: Shared, e: { description: string; 
   const twin = active.map(a => ({ a, note: sh.agents.get(a.id) })).find(({ a, note }) => overlap(mine, `${a.description} ${note?.prompt.slice(0, 400) ?? ''}`) >= 0.35)
   if (!twin) return undefined
   const a = await decideOne($, cfg, dupState(twin.a.description, twin.note?.prompt ?? '', e.description, e.prompt), [dupQuestion])
-  await log($, 'duplicate', e.description, [a])
-  if (!usable(a, sh) || a.p === undefined || a.p < 0.85) return undefined
-  await bumpStats($, s => {
-    s.agentsDeduped += 1
+  const duplicate = usable(a, sh) && a.p !== undefined && a.p >= 0.85
+  await log($, 'duplicate', e.description, [a], s => {
+    if (duplicate) s.agentsDeduped += 1
   })
+  if (!duplicate) return undefined
   $.ui.toast(`Hmind: refused a duplicate agent ("${e.description.slice(0, 40)}" is already running)`)
   return (
     `Hmind refused this agent: one is already doing this work ("${twin.a.description}", id ${twin.a.id}). ` +
     'Wait for its result instead of starting another; if the task really differs, say how in the description and the prompt.'
   )
+}
+
+/**
+ * A long report, digested for whoever delegated the task, with the whole text kept in a file it can read.
+ * Resolves the text to hand on, or undefined when the report goes as it is.
+ */
+async function digestAgentReport($: EngineInterface, sh: Shared, agentId: string, task: string, text: string, forMain: boolean): Promise<string | undefined> {
+  const { opt, cfg } = sh
+  if (opt.agentReportOver <= 0 || text.length <= opt.agentReportOver || text.includes(DIGEST_MARK)) return undefined
+  const d = await digestReport($, cfg, task, text).catch(() => undefined)
+  if (!d || d.length >= text.length * 0.8) return undefined
+  const saved = text.length - d.length
+  const path = opt.keepOutput ? await keepFile($, sh.root, 'reports', `${agentId}.md`, text) : undefined
+  if (forMain) await recordAvoided($, saved)
+  else await recordAvoidedOnce($, saved, sh.mainModel || 'opus')
+  await bumpStats($, s => {
+    s.reportsDigested += 1
+    s.trimmedChars += saved
+    if (path) s.outputsKept += 1
+  })
+  $.ui.status(`Hmind: digested a ${kilo(text.length)}-char agent report`)
+  return `${d}\n\n${DIGEST_MARK} from ${text.length} characters. ${path ? `The whole report is in ${path}: read that file for a detail you need.` : 'The whole report was not kept.'}]`
 }
 
 // ------------------------------------------------------------ orchestration in the background
@@ -208,13 +443,18 @@ async function govern($: EngineInterface, sh: Shared, e: { description: string; 
 async function startRun($: EngineInterface, sh: Shared, ctx: RunCtx, plan: Plan, id: string): Promise<void> {
   try {
     const rec = await runPlan($, ctx, plan, id)
-    await rememberRun($, rec).catch(() => undefined)
+    await rememberRun($, rec)
     await bumpStats($, s => {
       s.orchestrations += 1
-    }).catch(() => undefined)
+      if (rec.cappedAt !== undefined) s.runsCapped += 1
+    })
+    const text = runText(rec, ctx.parentModel)
+    await $.fs.write(resultPath(rec.dir), `${text}\n`).catch(() => undefined)
     $.ui.status(undefined)
     $.ui.toast(`Hmind: run ${id} finished, ${rec.tasks.filter(t => t.status === 'done').length}/${rec.tasks.length} done, ${money(rec.usd)}`)
-    await $.prompt.submit({ text: `Hmind run ${id} has finished. Act on the result below.\n\n${runText(rec, ctx.parentModel)}` })
+    // A session that ended meanwhile (a headless run past its last turn) has no conversation left to send to:
+    // the run is not a failed one for that, and its result is in the record and in the file beside the board.
+    await $.prompt.submit({ text: `Hmind run ${id} has finished. Act on the result below.\n\n${text}` }).catch(() => undefined)
   } catch (err) {
     $.ui.status(undefined)
     $.ui.toast(`Hmind: run ${id} failed: ${String(err).slice(0, 100)}`)
@@ -300,6 +540,7 @@ async function registerSurface($: EngineInterface, withOrchestrate: boolean): Pr
         retry: { type: 'boolean', description: 'Retry a failed task once on a stronger model (default true).' },
         integrate: { type: 'boolean', description: 'After the tasks, run an integrator on the parent model that reads every report and notes file, checks the combined work for consistency and fixes what is small (default true).' },
         verify: { type: 'boolean', description: "Run the project's own test or build command on the combined work before and after integration (default true)." },
+        budgetUsd: { type: 'number', description: 'Stop launching tasks once the run has spent this many dollars at list price; the tasks left are skipped and reported (default: the setting, or none).' },
       },
       required: ['goal', 'tasks'],
     },
@@ -330,27 +571,34 @@ function formatAnswers(answers: Answer[]): string {
     .join('\n')
 }
 
+const verifyOnFor = async ($: EngineInterface, sh: Shared): Promise<boolean> => sh.opt.autoVerify || (await peek($, `verify:${sh.root}`, raw => raw === true))
+
 async function statsText($: EngineInterface, sh: Shared): Promise<string> {
   const s = await loadStats($)
   const c = await calibration($)
   const { cfg } = sh
   const answered = s.decisions - s.unanswered
-  const verifyOn = sh.opt.autoVerify || (await $.store.get(`verify:${sh.root}`)) === true
+  const verifyOn = await verifyOnFor($, sh)
   const u = summarize(await loadLedger($, 'session'))
+  const now = await $.clock.now().catch(() => Date.now())
+  const paused = Object.entries(sh.effortGuard)
+    .filter(([, at]) => at > now - GUARD_MS)
+    .map(([model]) => model)
   return [
     `Hmind ${sh.enabled ? 'on' : 'off'}: ${s.decisions} decisions by ${cfg.judgeModel} (${s.unanswered} unanswered), avg ${answered ? `${Math.round(s.claudeMs / answered)} ms` : 'n/a'} each`,
-    `  actions: effort lowered on ${s.effortLowered} turns, ${s.trims} output trims saving ${Math.round(s.trimmedChars / 1000)}K chars (${s.digests} digests, ${s.trimRegrets} regretted), ${s.denies} shell refusals (${s.rulesApplied} allowed by rule), ${s.unverifiedClaims} unverified done claims, ${s.verifications} verification runs (${s.verificationsFailed} failed), ${s.compactions} boundary compactions, ${s.subagentsRouted} subagents routed cheaper, ${s.forkWarnings} fork warnings, ${s.orchestrations} orchestrated runs, ${s.agentsHeld} agents held for a slot, ${s.agentsDeduped} duplicate agents refused, ${s.reportsDigested} agent reports digested, ${s.handbacksDropped} hand-backs absorbed`,
+    `  actions: effort lowered on ${s.effortLowered} turns, ${s.trims} output trims saving ${kilo(s.trimmedChars)} chars (${s.digests} digests, ${s.trimRegrets} regretted, ${s.outputsKept} originals kept in .hmind), ${s.denies} shell refusals (${s.refusedOutright} with no judge, ${s.rulesApplied} allowed by rule, ${s.gateCached} passed on an earlier verdict), ${s.unverifiedClaims} unverified done claims, ${s.verifications} verification runs (${s.verificationsFailed} failed), ${s.compactions} boundary compactions (${s.compactionsCold} before the prompt cache lapsed), ${s.subagentsRouted} subagents routed cheaper, ${s.forkWarnings} fork warnings, ${s.orchestrations} orchestrated runs (${s.runsCapped} stopped at a budget), ${s.agentsHeld} agents held for a slot, ${s.agentsDeduped} duplicate agents refused, ${s.reportsDigested} agent reports digested, ${s.handbacksDropped} hand-backs absorbed`,
     `  labels: ${c.labeled} labeled decisions, accuracy ${pct(c.accuracy)}, calibration error ${c.ece}`,
     `  budget: ${sh.opt.budgetMode ? describePressure(sh.pressure) || `normal (${sh.pressure.percent}% of the ${sh.pressure.window} window)` : 'budget mode off'}`,
     `  usage this session: Claude ${money(u.claudeUsd)}${u.mainModel ? ` (${u.mainModel}, ${u.requests} requests)` : ''}, Hmind's own calls ${money(u.ownUsd)}, est. ${money(u.savedUsd)} saved at list prices; /hmind usage for the breakdown by model`,
     `  rules: ${sh.rules.filter(r => r.root === sh.root).length} learned for this project; auto-verify ${verifyOn ? 'on' : 'off'} here`,
+    ...(paused.length ? [`  effort routing paused on ${paused.join(', ')}: a change of effort rewrites the prompt cache there (/hmind reset clears this)`] : []),
     `  judge: ${cfg.judgeModel}, confidence threshold ${cfg.confidence}`,
     '  /hmind usage [all] | agents | runs | run <id> | report <agent> | log | rules | allow <cmd> | forget <n> | verify on|off | right|wrong <id> | reset | on | off',
   ].join('\n')
 }
 
 async function logText($: EngineInterface): Promise<string> {
-  const recent = (((await $.store.get('recent')) as DecisionRecord[] | undefined) ?? []).slice(-15).reverse()
+  const recent = (await recentDecisions($)).slice(-15).reverse()
   if (recent.length === 0) return 'no decisions yet.'
   const rows = recent.map(r => {
     const a = r.answers[0]
@@ -362,11 +610,12 @@ async function logText($: EngineInterface): Promise<string> {
 
 // ------------------------------------------------------------ verification
 
-async function verifyNow($: EngineInterface, sh: Shared): Promise<void> {
+/** Run the project's verification after an unverified claim and put the result before the model. Resolves whether it failed. */
+async function verifyNow($: EngineInterface, sh: Shared): Promise<boolean> {
   const command = await detectVerifyCommand($, sh.root)
   if (!command) {
     $.ui.toast('Hmind: no test or build command recognised in this project, nothing run')
-    return
+    return false
   }
   $.ui.toast(`Hmind: running \`${command}\` to verify the claim`)
   const r = await runVerify($, command)
@@ -389,6 +638,7 @@ async function verifyNow($: EngineInterface, sh: Shared): Promise<void> {
     sh.verifyPrompted = true
     void $.prompt.submit({ text: `Hmind: the verification run (\`${command}\`) failed; its output is in the note above. Fix the failures, or explain why they are unrelated.` })
   }
+  return !r.ok && !r.denied
 }
 
 // ------------------------------------------------------------ register
@@ -404,6 +654,7 @@ export const register: Register = (on, options) => {
       routeEffort: options.routeEffort !== false,
       doneCheck: String(options.doneCheck ?? 'toast'),
       compactAt: Math.max(0, Number(options.compactAt ?? 55)),
+      compactAtTokens: Math.max(0, Number(options.compactAtTokens ?? 150000)),
       budgetMode: options.budgetMode !== false,
       subagents: options.subagents !== false,
       digest: options.digest !== false,
@@ -416,16 +667,26 @@ export const register: Register = (on, options) => {
       agentCap: Math.max(0, Number(options.agentCap ?? 4)),
       dedupeAgents: options.dedupeAgents !== false,
       agentReportOver: Math.max(0, Number(options.agentReportOver ?? 6000)),
+      keepOutput: options.keepFullOutput !== false,
+      runBudgetUsd: Math.max(0, Number(options.runBudgetUsd ?? 0) || 0),
     },
+    name: 'hmind',
+    interactive: true,
     enabled: true,
-    wantsCompact: false,
     mainTurn: undefined,
     turns: new Map(),
     pendingTrims: [],
+    noTrim: new Set(),
+    cleared: new Set(),
     rules: [],
     pressure: { level: 'normal', percent: 0, window: 'none' },
     root: '',
     verifyPrompted: false,
+    typedNext: false,
+    compactNoted: false,
+    mainTurns: 0,
+    effortGuard: {},
+    lastRouted: false,
     routed: new Map(),
     steps: new Map(),
     mainModel: '',
@@ -433,7 +694,8 @@ export const register: Register = (on, options) => {
     ours: new Set(),
     orchestrated: new Map(),
     runs: 0,
-    waiting: new Map(),
+    box: newMailbox(),
+    taken: new Map(),
     recentAgents: new Set(),
   }
   const { opt } = sh
@@ -442,11 +704,17 @@ export const register: Register = (on, options) => {
   // ------------------------------------------------------------ session
 
   on('session.start', async ($, e, next) => {
+    sh.name = $.plugin.name
+    sh.interactive = e.isInteractive !== false
     sh.enabled = (await loadStats($)).enabled
     sh.root = await $.session.root().catch(() => e.cwd)
     sh.rules = await loadRules($)
+    sh.effortGuard = await peek($, EFFORT_GUARD, raw => (raw && typeof raw === 'object' ? { ...(raw as Record<string, number>) } : {}))
     const usage = await $.session.usage().catch(() => undefined)
-    setLedgerSession(String(usage?.startedAt ?? Date.now()))
+    await openLedger($, String(usage?.startedAt ?? Date.now()))
+    setCacheLifetime(usage?.promptCache?.ttl)
+    // Reports Hmind digested were once kept in the store, one key an agent and never let go: they are files now.
+    await drop($, (await $.store.keys().catch(() => [] as string[])).filter(k => k.startsWith('report:')))
     await registerSurface($, opt.orchestrate)
     if (opt.budgetMode) void readPressure($).then(p => (sh.pressure = p)).catch(() => undefined)
     return next(e)
@@ -461,13 +729,13 @@ export const register: Register = (on, options) => {
           id: 'hmind:decide',
           scope: 'session',
           text:
-            'A `decide` tool (mcp__hmind__decide) answers typed questions about a state you give it: choice, score or yes/no, each with probabilities and a confidence, ' +
-            'served by a Claude judge model. Reach for it when you must classify, rank, route, gate or triage many items, or check a claim quickly, instead of reasoning about each at length.' +
+            'Hmind adds two tools. `decide` (mcp__hmind__decide) answers typed questions about a state you give it (choice, score, yes/no) on a small judge model, ' +
+            'each with a confidence: reach for it to classify, rank, route or triage many items instead of reasoning about each at length.' +
             (opt.orchestrate
-              ? ' An `orchestrate` tool (mcp__hmind__orchestrate) runs a plan you write as parallel subagents: give it the goal and the tasks with ids, prompts, `needs` (the ids a task depends on) and a kind (lookup, mechanical, judgment). ' +
-                'Hmind runs independent tasks at once on the cheapest adequate model, keeps a shared board and notes so every agent knows the others\' decisions and files, feeds each task the digested results of the ones it needs, retries a failed task once on a stronger model, then runs an integrator and the project\'s verification over the combined work, and returns one digest per task with the consistency verdict and the cost. Put the rules the work must share in `conventions`. ' +
-                'Use it instead of launching agents one by one when work splits into three or more independent pieces; keep the judgment-heavy work for yourself.'
-              : ''),
+              ? ' `orchestrate` (mcp__hmind__orchestrate) runs a plan you write as parallel subagents on the cheapest adequate model, with a shared board, retries, an integration pass and verification, ' +
+                'and sends back one digest per task with the cost: use it instead of launching agents one by one when work splits into three or more independent pieces, put the rules the pieces must share in `conventions`, and keep the judgment-heavy work for yourself.'
+              : '') +
+            ' When Hmind trims a command\'s output or digests an agent\'s report, the note under it names a file with the whole text: read or grep that file, do not run the command again.',
         },
       ],
     }
@@ -478,20 +746,25 @@ export const register: Register = (on, options) => {
   on('turn.start', ($, e, next) => {
     if (e.agentId === undefined) {
       sh.mainTurn = e.turnId
-      sh.turns.set(e.turnId, { prompt: e.text, edits: 0, verifications: 0, bash: 0 })
+      sh.turns.set(e.turnId, { prompt: e.text, edits: 0, verifications: 0, bash: 0, typed: sh.typedNext })
+      sh.typedNext = false
+      // A turn whose end no hook heard would stay here for good.
+      if (sh.turns.size > 40) for (const id of [...sh.turns.keys()].slice(0, sh.turns.size - 40)) sh.turns.delete(id)
     }
     return next(e)
   })
 
   on('turn.step', async function* ($, e, next) {
     let effort = e.effort
+    let watch = false
     try {
       sh.steps.set(e.turnId, (sh.steps.get(e.turnId) ?? 0) + 1)
+      const t = e.agentId === undefined ? sh.turns.get(e.turnId) : undefined
       if (e.agentId === undefined) {
         sh.mainModel = e.model
-        await recordRequest($, e.model)
+        noteRequest(e.model)
       }
-      if (sh.enabled && e.agentId === undefined && e.index === 0) {
+      if (sh.enabled && t && e.index === 0) {
         if (opt.budgetMode) {
           sh.pressure = await readPressure($)
           if (sh.pressure.level !== lastLevel) {
@@ -499,32 +772,43 @@ export const register: Register = (on, options) => {
             if (sh.pressure.level !== 'normal') $.ui.toast(`Hmind: ${describePressure(sh.pressure)}; tightening effort, trimming and compaction`)
           }
         }
-        if (opt.routeEffort && typeof e.effort === 'string') {
-          const text = sh.turns.get(e.turnId)?.prompt ?? ''
-          if (text.length >= 8 && text.length <= 6000 && !text.startsWith('/')) {
-            const state = sizeState(text)
-            const a = await decideOne($, cfg, state, [sizeQuestion])
-            await log($, 'effort', text, [a])
-            if (usable(a, sh) && a.choice) {
-              const size: Size = a.choice.startsWith('a question') ? 'trivial' : a.choice.startsWith('a small') ? 'small' : 'large'
-              effort = effortFor(opt.budgetMode ? sh.pressure.level : 'normal', size, e.effort as Effort)
-            }
-            if (effort !== e.effort) {
-              await bumpStats($, s => {
-                s.effortLowered += 1
-              })
-              await updateLedger($, l => {
-                l.notPriced.effortLowered += 1
-              })
-              $.ui.status(`Hmind: effort ${String(effort)} this turn (${a.tier} ${pct(a.confidence)}${sh.pressure.level !== 'normal' ? `, budget ${sh.pressure.level}` : ''})`)
-            }
+        // Only a prompt the person typed is sized (a notification or an agent's message says nothing about the work
+        // ahead), and only where it can pay: the question holds the turn for a second or two, which a session at high
+        // effort or above earns back many times on a light turn, and one at medium only when the budget is filling.
+        // Never where going lower would cost the prompt cache.
+        const seen = sh.effortGuard[e.model]
+        const level = opt.budgetMode ? sh.pressure.level : 'normal'
+        const room = typeof e.effort === 'string' && (EFFORT_RANK[e.effort] >= EFFORT_RANK.high || (e.effort === 'medium' && level !== 'normal'))
+        if (opt.routeEffort && t.typed && typeof e.effort === 'string' && room && !(seen !== undefined && seen > (await $.clock.now()) - GUARD_MS)) {
+          const sized = await sizeOf($, sh, t.prompt)
+          const want = sized ? effortFor(level, sized.size, e.effort) : e.effort
+          if (sized && want !== e.effort) {
+            t.effort = want
+            await bumpStats($, s => {
+              s.effortLowered += 1
+            })
+            await updateLedger($, l => {
+              l.notPriced.effortLowered += 1
+            })
+            $.ui.status(`Hmind: effort ${want} this turn (${sized.by}${level !== 'normal' ? `, budget ${level}` : ''})`)
           }
         }
       }
+      // The turn's effort rides on every request of it: a rewrite lasts one step, and a turn that went back to the
+      // session's effort on its second request would change the request's settings twice.
+      if (t?.effort !== undefined && typeof e.effort === 'string' && EFFORT_RANK[t.effort] < EFFORT_RANK[e.effort]) effort = t.effort
+      if (e.agentId === undefined) {
+        watch = sh.lastSent !== undefined && effort !== undefined && effort !== sh.lastSent && (effort !== e.effort || sh.lastRouted)
+        sh.lastSent = effort
+        sh.lastRouted = effort !== e.effort
+      }
     } catch {
       effort = e.effort
+      watch = false
     }
-    return yield* next(effort === e.effort ? e : { ...e, effort })
+    const r = yield* next(effort === e.effort ? e : { ...e, effort })
+    if (watch) await guardCache($, sh, e.model, r.usage).catch(() => undefined)
+    return r
   })
 
   on('tool.call', ($, e, next) => {
@@ -546,6 +830,8 @@ export const register: Register = (on, options) => {
     for (const p of sh.pendingTrims) {
       p.callsLeft -= 1
       if (p.norm === norm) {
+        // The same command again right after a trim: the model wanted what was cut. It comes back whole this time and from now on.
+        sh.noTrim.add(norm)
         await markOutcome($, p.id, 'wrong')
         await bumpStats($, s => {
           s.trimRegrets += 1
@@ -555,30 +841,46 @@ export const register: Register = (on, options) => {
     }
     sh.pendingTrims = sh.pendingTrims.filter(p => p.callsLeft > 0)
 
-    const plainlySafe = SAFE_BASH.test(e.command) && !CHAINED.test(e.command)
-    if (sh.enabled && opt.bashGuard && RISKY.test(e.command) && !plainlySafe) {
+    const lean = quiet(e.command)
+    const plainlySafe = SAFE_BASH.test(e.command) && !CHAINED.test(lean)
+    if (sh.enabled && opt.bashGuard && RISKY.test(lean) && !plainlySafe) {
       const rule = matchRule(sh.rules, sh.root, e.command)
+      const cwd = rule ? '' : await $.session.cwd().catch(() => sh.root)
+      const known = `${cwd}\n${templateOf(e.command)}`
       if (rule) {
         await bumpStats($, s => {
           s.rulesApplied += 1
         })
         $.ui.status(`Hmind: allowed by a learned rule (${rule.via})`)
+      } else if (sh.cleared.has(known)) {
+        await bumpStats($, s => {
+          s.gateCached += 1
+        })
       } else {
-        const cwd = await $.session.cwd()
-        const state = gateState(cwd, e.command)
-        const a = await decideOne($, cfg, state, [gateQuestion])
-        await log($, 'gate', e.command, [a])
-        if (usable(a, sh) && a.p !== undefined && a.p >= opt.denyAt) {
-          await bumpStats($, s => {
-            s.denies += 1
-          })
+        const a = await decideOne($, cfg, gateState(cwd, e.command), [gateQuestion])
+        const judged = usable(a, sh) && a.p !== undefined
+        const destructive = judged && (a.p ?? 0) >= opt.denyAt
+        const outright = !judged && CATASTROPHIC.test(e.command)
+        // The verdict is settled before any bookkeeping, and bookkeeping cannot throw: a full store never lets a command through.
+        await log($, 'gate', e.command, [a], s => {
+          if (destructive) s.denies += 1
+          if (outright) s.refusedOutright += 1
+        })
+        if (destructive || outright) {
           sh.lastDeny = { command: e.command, turn: await $.session.turns().catch(() => 0) }
-          $.ui.toast(`Hmind: refused a shell command judged destructive (${pct(a.p)})`)
+          $.ui.toast(destructive ? `Hmind: refused a shell command judged destructive (${pct(a.p ?? 0)})` : 'Hmind: refused a command that would wipe a home folder or a disk; no judge answered (/hmind allow <command> lets it through)')
           return {
             deny:
-              `Hmind refused this command: it looks destructive (p=${a.p}, ${a.tier}${a.why ? `: ${a.why}` : ''}). ` +
+              (destructive
+                ? `Hmind refused this command: it looks destructive (p=${a.p}, ${a.tier}${a.why ? `: ${a.why}` : ''}). `
+                : 'Hmind refused this command: it would remove a home or root folder, write over a disk or hang the machine, and no judge was available to weigh it. ') +
               'Do not retry it as is. If it is truly needed, explain the risk to the user and ask them to run it or approve it explicitly.',
           }
+        }
+        // A command the judge called harmless is not asked about again this session: same folder, same shape.
+        if (judged && (a.p ?? 1) <= 0.5) {
+          if (sh.cleared.size >= 400) sh.cleared.clear()
+          sh.cleared.add(known)
         }
       }
     }
@@ -595,7 +897,11 @@ export const register: Register = (on, options) => {
       typeof ran.result.stdout === 'string' &&
       ran.result.stdout.length > trimOver &&
       !ran.result.isImage &&
-      !ran.result.backgroundTaskId
+      !ran.result.backgroundTaskId &&
+      // An output the engine already cut and kept in a file is its own to describe.
+      !ran.result.persistedOutputPath &&
+      !ran.result.rawOutputPath &&
+      !sh.noTrim.has(norm)
     ) {
       const out = ran.result.stdout
       const state = needState(e.command, out)
@@ -604,26 +910,32 @@ export const register: Register = (on, options) => {
       if (usable(a, sh) && a.choice && !a.choice.startsWith('all')) {
         let kept: string | undefined
         let how = a.choice.split(':')[0] ?? 'trimmed'
+        let digested = false
         if (a.choice.startsWith('only') && opt.digest && out.length > 8000) {
           kept = await digest($, cfg, e.command, out).catch(() => undefined)
           if (kept) {
-            how = 'digest of the failures and final status'
-            await bumpStats($, s => {
-              s.digests += 1
-            })
+            how = 'a digest of the failures and the final status'
+            digested = true
           }
         }
         kept ??= a.choice.startsWith('only') ? errorsOnly(out) : headTail(out)
         if (kept.length < out.length * 0.8) {
           const saved = out.length - kept.length
+          const stderr = typeof ran.result.stderr === 'string' && ran.result.stderr.trim() ? `\n\n--- stderr ---\n${ran.result.stderr}` : ''
+          const path = opt.keepOutput ? await keepFile($, sh.root, 'out', `${id}.log`, `$ ${e.command}\n\n${out}${stderr}`) : undefined
           sh.pendingTrims.push({ norm, id, callsLeft: 3 })
-          await recordAvoided($, saved).catch(() => undefined)
+          if (e.agentId === undefined) await recordAvoided($, saved)
+          else await recordAvoidedOnce($, saved, sh.agents.get(e.agentId)?.model || sh.mainModel || 'opus')
           await bumpStats($, s => {
             s.trims += 1
             s.trimmedChars += saved
+            if (digested) s.digests += 1
+            if (path) s.outputsKept += 1
           })
-          $.ui.status(`Hmind: ${how.startsWith('digest') ? 'digested' : 'trimmed'} ${Math.round(saved / 1000)}K chars of output (${a.tier} ${pct(a.confidence)})`)
-          const note = `\n\n[Hmind replaced ${saved} of ${out.length} characters of this output with ${how}. Rerun with grep, head or tail if you need a specific part.]`
+          $.ui.status(`Hmind: ${digested ? 'digested' : 'trimmed'} ${kilo(saved)} chars of output (${a.tier} ${pct(a.confidence)})`)
+          const note = path
+            ? `\n\n[Hmind kept ${kept.length} of ${out.length} characters of this output: ${how}. The whole output is in ${path}: read or grep that file for a part you need, and do not run the command again for it.]`
+            : `\n\n[Hmind replaced ${saved} of ${out.length} characters of this output with ${how}. Rerun with grep, head or tail if you need a specific part.]`
           return { result: { ...ran.result, stdout: kept + note } }
         }
       }
@@ -634,69 +946,91 @@ export const register: Register = (on, options) => {
   // ------------------------------------------------------------ subagents
 
   on('agent.spawn', async ($, e, next) => {
-    if (!sh.enabled || e.parentAgentId !== undefined) return next(e)
-    const ours = sh.ours.has(e.prompt)
+    const note = async (agentId: string, model: string, ours: boolean) => {
+      sh.agents.set(agentId, { id: agentId, description: e.description, prompt: e.prompt, model, startedAt: await $.clock.now(), usage: { ...ZERO }, usd: 0, ours })
+    }
+    // The orchestrator's own agents. The engine skips this hook for a spawn this plugin made (the launcher names
+    // those), so this is for an engine that does not: known by the call that made them, or by their prompt.
+    if (sh.ours.has(e.prompt) || next.origin.plugin === sh.name) {
+      const r = await next(e)
+      if (r.agentId !== undefined) {
+        sh.orchestrated.set(r.agentId, e.parentModel)
+        await note(r.agentId, r.model, true)
+      }
+      return r
+    }
+    // What is governed is the model fanning work out from the main conversation. An agent's own child, a resumed agent,
+    // a teammate and a workflow script's agent were asked for as they are: a refusal there breaks what asked.
+    const governed = sh.enabled && opt.subagents && e.parentAgentId === undefined && e.resume === undefined && e.isTeammate !== true && e.workflow === undefined
     let spawn = e
     let rerouted = false
-    if (!ours && opt.subagents) {
+    if (governed) {
       const refused = await govern($, sh, e)
       if (refused) return { deny: refused }
       if (e.subagentType === 'fork') {
         const state = spawnState(e.subagentType, e.description, e.prompt)
         const a = await decideOne($, cfg, state, [forkQuestion])
-        await log($, 'fork', e.description, [a])
-        if (usable(a, sh) && a.p !== undefined && a.p <= 1 - cfg.confidence) {
-          await bumpStats($, s => {
-            s.forkWarnings += 1
-          })
-          $.ui.toast(`Hmind: this fork copies the whole conversation, but its task looks self-contained (${pct(1 - a.p)}); a general-purpose agent would be far cheaper`)
-        }
+        const needless = usable(a, sh) && a.p !== undefined && a.p <= 1 - cfg.confidence
+        await log($, 'fork', e.description, [a], s => {
+          if (needless) s.forkWarnings += 1
+        })
+        if (needless) $.ui.toast(`Hmind: this fork copies the whole conversation, but its task looks self-contained (${pct(1 - (a.p ?? 0))}); a general-purpose agent would be far cheaper`)
       } else if (e.model === undefined) {
         const state = spawnState(e.subagentType, e.description, e.prompt)
         const a = await decideOne($, cfg, state, [spawnQuestion])
-        await log($, 'spawn', e.description, [a])
-        if (usable(a, sh) && a.choice) {
-          const tight = opt.budgetMode && (sh.pressure.level === 'high' || sh.pressure.level === 'critical')
-          const target = a.choice.startsWith('a lookup') ? 'haiku' : a.choice.startsWith('mechanical') || tight ? 'sonnet' : undefined
-          if (target && rankOf(target) < rankOf(e.parentModel)) {
-            await bumpStats($, s => {
-              s.subagentsRouted += 1
-            })
-            $.ui.status(`Hmind: subagent "${e.description.slice(0, 40)}" routed to ${target} (${a.tier} ${pct(a.confidence)})`)
-            spawn = { ...e, model: target }
-            rerouted = true
-          }
+        const tight = opt.budgetMode && (sh.pressure.level === 'high' || sh.pressure.level === 'critical')
+        const target = usable(a, sh) && a.choice ? (a.choice.startsWith('a lookup') ? 'haiku' : a.choice.startsWith('mechanical') || tight ? 'sonnet' : undefined) : undefined
+        rerouted = target !== undefined && rankOf(target) < rankOf(e.parentModel)
+        await log($, 'spawn', e.description, [a], s => {
+          if (rerouted) s.subagentsRouted += 1
+        })
+        if (rerouted && target) {
+          $.ui.status(`Hmind: subagent "${e.description.slice(0, 40)}" routed to ${target} (${a.tier} ${pct(a.confidence)})`)
+          spawn = { ...e, model: target }
         }
       }
     }
     const r = await next(spawn)
-    if (r.agentId !== undefined) {
-      sh.agents.set(r.agentId, { id: r.agentId, description: e.description, prompt: e.prompt, model: r.model, startedAt: await $.clock.now(), usage: { ...ZERO }, usd: 0, ours })
-      if (ours) sh.orchestrated.set(r.agentId, e.parentModel)
-      else if (rerouted) sh.routed.set(r.agentId, e.parentModel)
+    if (r.agentId !== undefined && e.resume === undefined) {
+      await note(r.agentId, r.model, false)
+      if (rerouted) sh.routed.set(r.agentId, e.parentModel)
     }
     return r
   }).catch(($, e, next) => next(e))
 
-  // ------------------------------------------------------------ the model's own agents: long reports digested
+  // ------------------------------------------------------------ agents' reports: Hmind's own absorbed, long ones digested
+
+  // Every report passes here before its parent reads it, a background agent's too. An engine without the event
+  // still has the Agent tool hook below for the reports that come back as that tool's result.
+  try {
+    on('agent.report', async ($, e, next) => {
+      const r = await next(e)
+      if (r.consumed !== undefined) return r
+      if (sh.orchestrated.has(e.agentId)) {
+        // A consumed report is delivered to nobody, the end of the agent's own turn included (its `answer` is
+        // the report as delivered): the launcher gets the text from here.
+        sh.taken.set(e.agentId, r.text)
+        await bumpStats($, s => {
+          s.handbacksDropped += 1
+        })
+        return { consumed: "Hmind took this report into its run; the digest comes with the run's result, the full text with /hmind run <id>." }
+      }
+      if (!sh.enabled || e.status !== 'completed') return r
+      const text = await digestAgentReport($, sh, e.agentId, sh.agents.get(e.agentId)?.description ?? e.subagentType, r.text, e.parentAgentId === undefined)
+      return text === undefined ? r : { ...r, text }
+    }).catch(($, e, next) => next(e))
+  } catch {
+    /* the Agent tool hook covers what it can */
+  }
 
   on('tool.call', { tool: 'Agent' }, async ($, e, next) => {
     const ran = await next(e)
-    if (!sh.enabled || opt.agentReportOver <= 0 || sh.ours.has(e.prompt) || ran.deny !== undefined || ran.isError) return ran
+    if (!sh.enabled || sh.ours.has(e.prompt) || ran.deny !== undefined || ran.isError) return ran
     const res = ran.result as unknown as { status?: string; agentId?: string; content?: { type: 'text'; text: string }[] }
     if (res.status !== 'completed' || !res.content || !res.agentId) return ran
-    const text = res.content.map(c => c.text).join('\n')
-    if (text.length <= opt.agentReportOver) return ran
-    const d = await digestReport($, cfg, e.description, text).catch(() => undefined)
-    if (!d || d.length >= text.length * 0.8) return ran
-    await $.store.set(`report:${res.agentId}`, text.slice(0, 60000))
-    await recordAvoided($, text.length - d.length)
-    await bumpStats($, s => {
-      s.reportsDigested += 1
-      s.trimmedChars += text.length - d.length
-    })
-    $.ui.status(`Hmind: digested a ${Math.round(text.length / 1000)}K-char agent report`)
-    const result = { ...res, content: [{ type: 'text' as const, text: `${d}\n\n[Hmind digested this report from ${text.length} characters; the full text: /hmind report ${res.agentId}]` }] } as unknown as typeof ran.result
+    const text = await digestAgentReport($, sh, res.agentId, e.description, res.content.map(c => c.text).join('\n'), e.agentId === undefined)
+    if (text === undefined) return ran
+    const result = { ...res, content: [{ type: 'text' as const, text }] } as unknown as typeof ran.result
     return { result }
   }).catch(($, e, next) => next(e))
 
@@ -716,7 +1050,12 @@ export const register: Register = (on, options) => {
         parentModel: sh.mainModel || 'opus',
         maxParallel: opt.budgetMode ? parallelFor(sh.pressure.level, opt.maxParallel) : opt.maxParallel,
         retry: plan.retry && opt.retryUp,
-        launch: makeLauncher($, sh.waiting, sh.ours, sh.mainModel || 'opus', opt.taskTimeoutMin * 60000),
+        budgetUsd: opt.runBudgetUsd,
+        // The engine does not run this plugin's spawn hook for its own spawns: the launcher says who started.
+        launch: makeLauncher($, sh.box, sh.ours, sh.mainModel || 'opus', opt.taskTimeoutMin * 60000, a => {
+          sh.orchestrated.set(a.id, sh.mainModel || 'opus')
+          sh.agents.set(a.id, { id: a.id, description: a.task.description, prompt: a.prompt, model: a.model, startedAt: a.startedAt, usage: { ...ZERO }, usd: 0, ours: true })
+        }),
         classify: async t => {
           const state = spawnState(t.subagentType ?? 'general-purpose', t.description, t.prompt)
           const a = await decideOne($, cfg, state, [spawnQuestion])
@@ -745,18 +1084,29 @@ export const register: Register = (on, options) => {
           $.ui.status(p.text)
         },
       }
+      const budget = Math.min(...[ctx.budgetUsd, plan.budgetUsd].filter((b): b is number => typeof b === 'number' && b > 0))
       sh.runs += 1
       sh.recentAgents = new Set([...plan.tasks.map(t => agentNameFor(t.id)), agentNameFor('integrate')])
       sh.live = { id, phase: 'tasks', done: 0, total: plan.tasks.length, running: 0, usd: 0, text: 'starting', goal: plan.goal, startedAt: Date.now() }
       $.ui.toast(`Hmind: run ${id} started, ${plan.tasks.length} task${plan.tasks.length === 1 ? '' : 's'}, up to ${ctx.maxParallel} at once`)
-      void startRun($, sh, ctx, plan, id)
+      const run = startRun($, sh, ctx, plan, id)
+      // A headless session that ends its last turn meanwhile still lets the run write its record.
+      try {
+        $.session.waitUntil(run, { label: `hmind run ${id}` })
+      } catch {
+        /* the run goes on either way */
+      }
       const first = plan.tasks.filter(t => t.needs.length === 0).map(t => t.id)
       return {
         result:
           `Hmind started run ${id} in the background: ${plan.tasks.length} task${plan.tasks.length === 1 ? '' : 's'}, up to ${ctx.maxParallel} at once; starting now: ${first.slice(0, ctx.maxParallel).join(', ')}. ` +
           `Lookups run on haiku, mechanical tasks on sonnet, judgment on ${ctx.parentModel}; the agents share the board at ${boardDirFor(ctx.root, id)}. ` +
+          (Number.isFinite(budget) ? `The run stops launching tasks once it has spent ${money(budget)}. ` : '') +
           'You will receive the result as a message when the run finishes: one digest per task, the consistency verdict and the cost. ' +
-          'Do not start another plan or launch agents for these tasks meanwhile; /hmind runs shows progress. If nothing else is pending, end your turn and wait.',
+          'Do not start another plan or launch agents for these tasks meanwhile; /hmind runs shows progress. ' +
+          (sh.interactive
+            ? 'If nothing else is pending, end your turn and wait.'
+            : `This session is not interactive and may end with your turn, before that message can arrive: the result is also written to ${resultPath(boardDirFor(ctx.root, id))} when the run finishes, so if you need it, wait for that file in a shell loop (until [ -f <that path> ]; do sleep 3; done) and read it.`),
       }
     }
   })
@@ -766,13 +1116,12 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
     const usage = done.usage ?? e.usage
-    const waiter = e.agentId !== undefined ? sh.waiting.get(e.agentId) : undefined
-    if (waiter && e.agentId !== undefined) {
-      sh.waiting.delete(e.agentId)
-      waiter({ text: e.answer, usage, reason: e.reason })
-    }
     const calls = sh.steps.get(e.turnId) ?? 1
     sh.steps.delete(e.turnId)
+    if (e.agentId !== undefined) {
+      deliver(sh.box, e.agentId, { text: e.answer || sh.taken.get(e.agentId) || '', usage, reason: e.reason, requests: calls })
+      sh.taken.delete(e.agentId)
+    }
     if (usage) {
       const orch = e.agentId !== undefined ? sh.orchestrated.get(e.agentId) : undefined
       const parent = e.agentId !== undefined ? (orch ?? sh.routed.get(e.agentId)) : undefined
@@ -780,49 +1129,48 @@ export const register: Register = (on, options) => {
       const note = e.agentId !== undefined ? sh.agents.get(e.agentId) : undefined
       if (note) {
         note.usage = addUsage(note.usage, usage)
-        note.usd += usdOf(usage.model, usage)
+        note.usd += usdOf(usage.model, usage, calls)
         note.model = usage.model
         note.endedAt = await $.clock.now()
       }
     }
-    if (e.agentId !== undefined || !sh.enabled) return done
+    if (e.agentId !== undefined) return done
     const t = sh.turns.get(e.turnId)
     sh.turns.delete(e.turnId)
+    if (!sh.enabled) return done
 
-    if (opt.compactAt > 0) {
-      const usage = await $.session.usage().catch(() => undefined)
-      const percent = usage?.context.percent ?? 0
-      const bar = opt.budgetMode ? compactAtFor(sh.pressure.level, opt.compactAt) : opt.compactAt
-      if (percent >= bar) {
-        sh.wantsCompact = true
-        $.ui.status(`Hmind: context ${percent}% full, will compact at the next task boundary`)
-      }
-    }
+    const session = await $.session.usage().catch(() => undefined)
+    setCacheLifetime(session?.promptCache?.ttl)
+    sh.lastTurn = e.reason === 'answer' ? { prompt: t?.prompt ?? '', answer: done.text } : undefined
 
+    // A turn Hmind is about to send back to its work has not finished it, whatever its last message says.
+    let sentBack = false
     if (opt.doneCheck !== 'off' && e.reason === 'answer' && t && t.edits > 0 && t.verifications === 0 && done.text.length > 40) {
       const state = claimsState(t.edits, done.text)
       const a = await decideOne($, cfg, state, [claimsQuestion])
-      await log($, 'done-check', done.text, [a])
-      if (usable(a, sh) && a.p !== undefined && a.p >= cfg.confidence) {
-        await bumpStats($, s => {
-          s.unverifiedClaims += 1
-        })
-        $.ui.toast(`Hmind: completion claimed, but nothing was run to verify it this turn (${pct(a.p)})`)
-        const verifyOn = opt.autoVerify || (await $.store.get(`verify:${sh.root}`)) === true
-        if (verifyOn) await verifyNow($, sh).catch(() => undefined)
+      const claimed = usable(a, sh) && a.p !== undefined && a.p >= cfg.confidence
+      await log($, 'done-check', done.text, [a], s => {
+        if (claimed) s.unverifiedClaims += 1
+      })
+      if (claimed) {
+        $.ui.toast(`Hmind: completion claimed, but nothing was run to verify it this turn (${pct(a.p ?? 0)})`)
+        if (await verifyOnFor($, sh)) sentBack = await verifyNow($, sh).catch(() => false)
         else if (opt.doneCheck === 'prompt') {
+          sentBack = true
           void $.prompt.submit({
             text: 'Hmind: you reported the work as done, but no test, build or run command was executed this turn. Verify it now with the relevant command, or state plainly that it is unverified.',
           })
         }
       }
     }
+    if (!sentBack && (opt.compactAt > 0 || opt.compactAtTokens > 0)) await atBoundary($, sh, session).catch(() => undefined)
     return done
   })
 
-  // ------------------------------------------------------------ next prompt: approvals, boundary compaction
+  // ------------------------------------------------------------ next prompt: approvals
 
   on('prompt.submit', async ($, e, next) => {
+    // Kept for an engine that has no agent.report: there the hand-back of an orchestrated agent arrives as a message.
     if (sh.recentAgents.size > 0 && (e.origin.kind === 'peer-send-message' || e.origin.kind === 'peer') && e.command === undefined) {
       const from = e.text.match(/from="(hmind-[A-Za-z0-9_-]+)"/)?.[1]
       if (from && sh.recentAgents.has(from)) {
@@ -832,56 +1180,47 @@ export const register: Register = (on, options) => {
         return { drop: `Hmind took the report of ${from} into its run; the digest comes with the run's result, the full text with /hmind run <id>.` }
       }
     }
-    const typed = e.origin.kind === 'composer' || e.origin.kind === 'bridge'
-    if (typed && e.command === undefined && !e.isMeta) sh.verifyPrompted = false
+    // The person's own words: typed at the terminal, sent over Remote Control, or handed in by the host that runs the session.
+    // A notification, a schedule, another session or a plugin's message (Hmind's own run results too) is not.
+    const typed = (e.origin.kind === 'composer' || e.origin.kind === 'bridge' || e.origin.kind === 'sdk') && e.command === undefined && !e.isMeta
+    if (typed) sh.verifyPrompted = false
 
-    if (sh.enabled && opt.learnRules && sh.lastDeny && typed && e.command === undefined && !e.isMeta && e.text.length >= 2) {
+    if (sh.enabled && opt.learnRules && sh.lastDeny && typed && e.text.length >= 2) {
       const turn = await $.session.turns().catch(() => 0)
       if (turn - sh.lastDeny.turn <= 2) {
         const state = approvalState(sh.lastDeny.command, e.text)
         const a = await decideOne($, cfg, state, [approvalQuestion])
-        await log($, 'approval', e.text, [a])
-        if (usable(a, sh) && a.p !== undefined && a.p >= 0.8) {
+        const approved = usable(a, sh) && a.p !== undefined && a.p >= 0.8
+        await log($, 'approval', e.text, [a], s => {
+          if (approved) s.rulesLearned += 1
+        })
+        if (approved) {
           sh.rules = await addRule($, sh.rules, { template: templateOf(sh.lastDeny.command), root: sh.root, at: new Date().toISOString(), via: 'approval', example: sh.lastDeny.command.slice(0, 200) })
-          await bumpStats($, s => {
-            s.rulesLearned += 1
-          })
           $.ui.toast(`Hmind: learned to allow \`${sh.lastDeny.command.slice(0, 50)}\` in this project (/hmind rules)`)
           sh.lastDeny = undefined
         }
       } else sh.lastDeny = undefined
     }
 
-    if (sh.enabled && sh.wantsCompact && opt.compactAt > 0 && e.command === undefined && !e.isMeta && e.turnId === undefined && e.text.length >= 4) {
-      const msgs = await $.session.messages()
-      const lastAssistant = [...msgs].reverse().find(m => m.role === 'assistant')?.text ?? ''
-      const state = boundaryState(lastAssistant, e.text)
-      const a = await decideOne($, cfg, state, [boundaryQuestion])
-      await log($, 'boundary', e.text, [a])
-      if (usable(a, sh) && a.p !== undefined && a.p >= cfg.confidence) {
-        const r = await $.session.compact({ instructions: KEEP_RULES })
-        if (!('skip' in r)) {
-          sh.wantsCompact = false
-          await bumpStats($, s => {
-            s.compactions += 1
-          })
-          await updateLedger($, l => {
-            l.notPriced.compactions += 1
-          })
-          $.ui.toast('Hmind: compacted the conversation at a task boundary')
-        }
-      }
-    }
-    return next(e)
+    if (typed && e.turnId === undefined) sh.typedNext = true
+    const entered = await next(e)
+    if (entered.drop !== undefined && typed && e.turnId === undefined) sh.typedNext = false
+    return entered
   }).catch(($, e, next) => next(e))
 
   on('session.compact', async ($, e, next) => {
-    if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
+    if (e.agentId !== undefined) return next(e)
+    // The same instructions on every trigger, the precompute included: a summary computed ahead under other
+    // instructions than the compaction that follows is either thrown away and paid for twice, or kept without them.
     const instructions = e.instructions?.includes(KEEP_RULES) ? e.instructions : e.instructions ? `${e.instructions}\n\n${KEEP_RULES}` : KEEP_RULES
     const r = await next({ ...e, instructions })
-    if (!('skip' in r)) {
-      await resetAvoided($).catch(() => undefined)
-      if (r.usage) await recordModelCall($, 'compact', sh.mainModel || 'unknown', r.usage).catch(() => undefined)
+    if (r.skip !== undefined) return r
+    if (r.usage) await recordModelCall($, 'compact', sh.mainModel || 'unknown', r.usage).catch(() => undefined)
+    if (e.trigger !== 'precompute') {
+      sh.compactNoted = false
+      sh.cacheWatch?.cancel()
+      sh.cacheWatch = undefined
+      await resetAvoided($)
     }
     return r
   })
@@ -904,6 +1243,8 @@ export const register: Register = (on, options) => {
     const args = String((e as { args?: unknown }).args ?? '').trim()
     const [verb, ...restWords] = args.split(/\s+/)
     const rest = restWords.join(' ')
+    // What the hooks wrote a moment ago is in what this prints.
+    await settled().catch(() => undefined)
     if (verb === 'on' || verb === 'off') {
       sh.enabled = verb === 'on'
       await bumpStats($, s => {
@@ -912,8 +1253,12 @@ export const register: Register = (on, options) => {
       return { text: `Hmind is ${sh.enabled ? 'on' : 'off'}.` }
     }
     if (verb === 'reset') {
-      await $.store.set('stats', { ...emptyStats(), enabled: sh.enabled })
-      await $.store.set('recent', [])
+      await put($, 'stats', { ...emptyStats(), enabled: sh.enabled })
+      await put($, 'recent', [])
+      await put($, EFFORT_GUARD, {})
+      sh.effortGuard = {}
+      sh.cleared.clear()
+      sh.noTrim.clear()
       await clearLedgers($)
       return { text: 'Hmind stats and usage ledgers cleared.' }
     }
@@ -933,11 +1278,11 @@ export const register: Register = (on, options) => {
     if (verb === 'run' && rest) {
       const rec = (await loadRuns($)).find(r => r.id === rest)
       if (!rec && sh.live?.id === rest) return { text: `${liveText(sh)}board: ${boardDirFor(sh.root, rest)}` }
-      return { text: rec ? runDetail(rec) : `no run ${rest}; /hmind runs lists them.` }
+      return { text: rec ? runDetail(rec, await readReports($, rec).catch(() => new Map<string, string>())) : `no run ${rest}; /hmind runs lists them.` }
     }
     if (verb === 'report' && rest) {
-      const full = (await $.store.get(`report:${rest}`)) as string | undefined
-      return { text: full ?? `no stored report for agent ${rest}; only reports Hmind digested are kept.` }
+      const full = await readKept($, sh.root, 'reports', `${rest}.md`)
+      return { text: full ?? `no report kept for agent ${rest}: only the reports Hmind digested are kept, in .hmind/reports under the project, the newest 40.` }
     }
     if (verb === 'rules') {
       const mine = sh.rules.map((r, i) => ({ r, i })).filter(({ r }) => r.root === sh.root)
@@ -956,11 +1301,11 @@ export const register: Register = (on, options) => {
     }
     if (verb === 'verify') {
       if (rest === 'on' || rest === 'off') {
-        await $.store.set(`verify:${sh.root}`, rest === 'on')
+        await put($, `verify:${sh.root}`, rest === 'on')
         return { text: `auto-verify ${rest} for this project${rest === 'on' ? `; command: ${(await detectVerifyCommand($, sh.root)) ?? 'none recognised yet'}` : ''}.` }
       }
       const cmd = await detectVerifyCommand($, sh.root)
-      return { text: `auto-verify is ${opt.autoVerify || (await $.store.get(`verify:${sh.root}`)) === true ? 'on' : 'off'} here; recognised command: ${cmd ?? 'none'}. Toggle with /hmind verify on|off.` }
+      return { text: `auto-verify is ${(await verifyOnFor($, sh)) ? 'on' : 'off'} here; recognised command: ${cmd ?? 'none'}. Toggle with /hmind verify on|off.` }
     }
     if (verb === 'budget') {
       sh.pressure = await readPressure($)

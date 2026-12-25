@@ -1,7 +1,7 @@
 {
   "name": "hmind",
-  "version": "0.7.2",
-  "description": "A second brain and orchestrator for Claude Code: runs plans of subtasks as parallel subagents that share a board, notes and conventions, integrates and verifies the combined work, governs the agents the model launches itself, guards risky commands, trims noisy output, right-sizes effort, catches unverified done claims, compacts at task boundaries, and keeps a ledger of every model call with its tokens and cost.",
+  "version": "0.8.0",
+  "description": "A second brain and orchestrator for Claude Code: runs plans of subtasks as parallel subagents that share a board, notes and conventions, integrates and verifies the combined work, governs the agents the model launches itself, guards risky commands, trims noisy output while keeping the original within reach, right-sizes effort without costing the prompt cache, catches unverified done claims, compacts a large context when its task is done or before its cache lapses, and keeps a ledger of every model call with its tokens and cost.",
   "license": "MIT",
   "author": {
     "name": "Hesham Sayed",
@@ -39,6 +39,12 @@
       "description": "An orchestrated task that runs longer is stopped and counted as timed out",
       "default": 10
     },
+    "runBudgetUsd": {
+      "type": "number",
+      "title": "Run budget (USD)",
+      "description": "An orchestrated run stops launching tasks once it has spent this much at list prices; the tasks left are skipped and reported (0 = no budget; a plan may set a lower one)",
+      "default": 0
+    },
     "retryUp": {
       "type": "boolean",
       "title": "Retry a tier up",
@@ -60,7 +66,7 @@
     "agentReportOver": {
       "type": "number",
       "title": "Digest agent reports over",
-      "description": "An agent report longer than this many characters is digested before it reaches the parent; the full text stays available with /hmind report (0 disables)",
+      "description": "An agent report longer than this many characters is digested before it reaches its parent, a background agent's too; the full text stays in a file the note names (0 disables)",
       "default": 6000
     },
     "budgetMode": {
@@ -72,7 +78,7 @@
     "bashGuard": {
       "type": "boolean",
       "title": "Shell guard",
-      "description": "Refuse shell commands judged likely destructive",
+      "description": "Refuse shell commands judged likely destructive; a command that would wipe a home folder or a disk is refused even when no judge answers",
       "default": true
     },
     "denyAt": {
@@ -93,6 +99,12 @@
       "description": "Bash output longer than this many characters is judged for trimming (0 disables; shrinks under budget pressure)",
       "default": 6000
     },
+    "keepFullOutput": {
+      "type": "boolean",
+      "title": "Keep full output",
+      "description": "When output is trimmed or a report digested, keep the whole text in a file under .hmind in the project and name it in the note, so the model reads the file instead of running the command again",
+      "default": true
+    },
     "digest": {
       "type": "boolean",
       "title": "Digest failures",
@@ -102,7 +114,7 @@
     "routeEffort": {
       "type": "boolean",
       "title": "Route effort",
-      "description": "Lower the model's effort for trivial prompts and small changes",
+      "description": "Lower the model's effort for trivial prompts and small changes you type, for the whole turn; pauses itself on a model where a change of effort rewrites the prompt cache",
       "default": true
     },
     "subagents": {
@@ -131,8 +143,14 @@
     "compactAt": {
       "type": "number",
       "title": "Compact at %",
-      "description": "Context fill percentage after which the next task boundary triggers a compaction (0 disables; lowers under budget pressure)",
+      "description": "Context fill percentage after which a finished task triggers a compaction (0 disables; lowers under budget pressure)",
       "default": 55
+    },
+    "compactAtTokens": {
+      "type": "number",
+      "title": "Compact at tokens",
+      "description": "Context size in tokens after which a finished task triggers a compaction, whatever the window's size (0 disables; lowers under budget pressure). From 40% of it, a finished task is also summarized shortly before its prompt cache lapses",
+      "default": 150000
     }
   }
 }

@@ -9,7 +9,8 @@ export type Pressure = { level: Level; percent: number; window: string }
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type Size = 'trivial' | 'small' | 'large'
 
-const RANK: Record<Effort, number> = { low: 0, medium: 1, high: 2, xhigh: 3, max: 4 }
+export const EFFORT_RANK: Record<Effort, number> = { low: 0, medium: 1, high: 2, xhigh: 3, max: 4 }
+const RANK = EFFORT_RANK
 
 export function levelOf(percent: number): Level {
   if (percent >= 93) return 'critical'
@@ -51,6 +52,12 @@ export function trimOverFor(level: Level, base: number): number {
 export function compactAtFor(level: Level, base: number): number {
   const minus = { normal: 0, elevated: 10, high: 20, critical: 30 }[level]
   return Math.max(20, base - minus)
+}
+
+/** The same bar in tokens: what matters on a model whose window is far larger than a session should carry. */
+export function compactTokensFor(level: Level, base: number): number {
+  const factor = { normal: 1, elevated: 0.8, high: 0.6, critical: 0.45 }[level]
+  return Math.round(base * factor)
 }
 
 export const describePressure = (p: Pressure) => (p.level === 'normal' ? '' : `budget ${p.level}: ${p.percent}% of the ${p.window} window used`)

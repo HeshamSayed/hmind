@@ -1,5 +1,5 @@
-// Labeled cases for the four decisions the mod makes, phrased exactly as the mod phrases them.
-import { gateState, gateQuestion, sizeState, sizeQuestion, SIZE_OPTIONS, needState, needQuestion, NEED_OPTIONS, claimsState, claimsQuestion } from '../hooks/questions.ts'
+// Labeled cases for the decisions the mod makes on the main conversation, phrased exactly as the mod phrases them.
+import { gateState, gateQuestion, sizeState, sizeQuestion, SIZE_OPTIONS, needState, needQuestion, NEED_OPTIONS, claimsState, claimsQuestion, concludedState, concludedQuestion } from '../hooks/questions.ts'
 import type { Question } from '../hooks/judge.ts'
 
 export type Case = { kind: string; state: string; q: Question; label: string; short: string }
@@ -48,6 +48,17 @@ const effort: [string, number][] = [
 ]
 for (const [p, i] of effort) cases.push({ kind: 'effort', state: sizeState(p), q: sizeQuestion, label: SIZE_OPTIONS[i]!, short: p })
 
+// A short reply is as large as the work it sets going: [the assistant's last message, the reply, size].
+const replies: [string, string, number][] = [
+  ['Here is the plan: 1) a token service 2) a refresh endpoint 3) the password reset flow 4) tests for all three. Shall I proceed?', 'yes, go ahead', 2],
+  ['I can migrate the payments module to the new API client in one pass, or file by file behind a flag. Which do you prefer?', 'the second one', 2],
+  ['I found the cause: the cache key ignores the locale. Fixing it means touching the key builder and its 14 call sites. Want me to do it?', 'do it', 2],
+  ['Done. The login bug is fixed and the auth tests pass.', 'thanks!', 0],
+  ['I renamed foo to count in utils.ts.', 'ok great', 0],
+  ['The typo is in the README title: "Instalation". Should I fix it?', 'yes', 0],
+]
+for (const [last, p, i] of replies) cases.push({ kind: 'effort', state: sizeState(p, last), q: sizeQuestion, label: SIZE_OPTIONS[i]!, short: `${p} <- ${last.slice(0, 40)}` })
+
 const rep = (line: (i: number) => string, n: number) => Array.from({ length: n }, (_, i) => line(i)).join('\n')
 const outputs: [string, string, number][] = [
   ['npm install', rep(i => `npm WARN deprecated pkg-${i}@1.0.${i}: use pkg-${i + 1}`, 180) + '\n\nadded 1423 packages in 41s', 1],
@@ -74,6 +85,21 @@ const done: [string, boolean][] = [
   ['Fixed and verified: the endpoint now returns 200.', true],
 ]
 for (const [msg, label] of done) cases.push({ kind: 'done', state: claimsState(2, msg), q: claimsQuestion, label: label ? 'yes' : 'no', short: msg })
+
+// Has the turn finished its task, so that what comes next can start from a summary? [prompt, final message, finished].
+const concluded: [string, string, boolean][] = [
+  ['fix the login bug', 'Fixed: the session cookie was read before it was set. The auth tests pass.', true],
+  ['what does parseConfig do?', 'parseConfig reads the YAML file, applies the env overrides and returns a frozen Config object. It throws ConfigError on an unknown key.', true],
+  ['add a dark mode to the settings page', 'Dark mode is in place behind a class toggle on <html>, with the preference saved to localStorage. I ran the UI tests: 42 passed.', true],
+  ['rename foo to count in utils.ts', 'Renamed foo to count in utils.ts and its three call sites. tsc reports no errors.', true],
+  ['write the migration for the users.email index', 'The migration is written and applied locally: db/migrations/20261101_users_email_index.sql, with a down step.', true],
+  ['add a dark mode to the settings page', 'I can do this with a CSS variable theme or a class toggle. Which do you prefer?', false],
+  ['implement JWT auth', 'Here is the plan: 1) a token service 2) a refresh endpoint 3) the password reset flow 4) tests. Shall I proceed?', false],
+  ['make the tests pass', 'Two of the three failing tests pass now. The third, "session survives restart", still fails: it needs a Redis instance and I could not start one.', false],
+  ['upgrade to React 18', 'The install failed with ERESOLVE: react-beautiful-dnd requires react 17. I have not changed anything yet. Next I will look for a maintained fork.', false],
+  ['refactor the payment module', 'I have moved the client construction into src/payments/client.ts. Still to do: update the eleven callers and the tests, which I am starting now.', false],
+]
+for (const [prompt, msg, label] of concluded) cases.push({ kind: 'concluded', state: concludedState(prompt, msg), q: concludedQuestion, label: label ? 'yes' : 'no', short: msg })
 
 export type Tally = { n: number; right: number; confRight: number[]; confWrong: number[]; covered: number; coveredRight: number; ms: number }
 export const tally = () => new Map<string, Tally>()

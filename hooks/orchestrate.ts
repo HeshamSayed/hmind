@@ -18,15 +18,17 @@ import type { EngineInterface } from 'claude-code'
 
 import type { Level } from './budget'
 import { digestReport } from './digest'
+import { ensureIgnored, hmindDir } from './files'
 import type { JudgeConfig } from './judge'
 import { joinPath } from './platform'
-import { fmt, money, usdOf } from './pricing'
+import { fmt, money, rankOf, usdOf } from './pricing'
 import type { Usage } from './pricing'
+import { asList, mutate, peek } from './store'
 
 export type Kind = 'lookup' | 'mechanical' | 'judgment'
 export type Alias = 'haiku' | 'sonnet' | 'opus' | 'fable'
 export type Task = { id: string; description: string; prompt: string; needs: string[]; kind?: Kind; model?: Alias; subagentType?: string }
-export type Plan = { goal: string; tasks: Task[]; maxParallel?: number; retry: boolean; conventions?: string; integrate: boolean; verify: boolean }
+export type Plan = { goal: string; tasks: Task[]; maxParallel?: number; retry: boolean; conventions?: string; integrate: boolean; verify: boolean; budgetUsd?: number }
 export type Status = 'done' | 'partial' | 'blocked' | 'failed' | 'timeout' | 'skipped'
 export type TaskResult = {
   id: string
@@ -55,6 +57,8 @@ export type RunRecord = {
   verify: VerifyOutcome[]
   usd: number
   parentUsd: number
+  /** the budget the run stopped launching tasks at, when it reached one */
+  cappedAt?: number
 }
 
 const KINDS = new Set(['lookup', 'mechanical', 'judgment'])
@@ -65,12 +69,13 @@ export const addUsage = (a: Usage, b: Usage): Usage => ({
   output_tokens: a.output_tokens + b.output_tokens,
   cache_read_input_tokens: a.cache_read_input_tokens + b.cache_read_input_tokens,
   cache_creation_input_tokens: a.cache_creation_input_tokens + b.cache_creation_input_tokens,
+  ephemeral_1h_input_tokens: (a.ephemeral_1h_input_tokens ?? 0) + (b.ephemeral_1h_input_tokens ?? 0),
 })
 
 // ---------------------------------------------------------------- the plan
 
 export function parsePlan(raw: unknown): Plan | string {
-  const r = raw as { goal?: unknown; tasks?: unknown; maxParallel?: unknown; retry?: unknown; conventions?: unknown; integrate?: unknown; verify?: unknown }
+  const r = raw as { goal?: unknown; tasks?: unknown; maxParallel?: unknown; retry?: unknown; conventions?: unknown; integrate?: unknown; verify?: unknown; budgetUsd?: unknown }
   if (typeof r.goal !== 'string' || r.goal.trim().length < 3) return 'orchestrate needs a `goal` string.'
   if (!Array.isArray(r.tasks) || r.tasks.length === 0 || r.tasks.length > 24) return 'orchestrate needs 1 to 24 `tasks`.'
   const tasks: Task[] = []
@@ -106,7 +111,8 @@ export function parsePlan(raw: unknown): Plan | string {
   if (hasCycle(tasks)) return 'the tasks depend on each other in a cycle.'
   const maxParallel = r.maxParallel === undefined ? undefined : Math.max(1, Math.min(8, Number(r.maxParallel) || 1))
   const conventions = typeof r.conventions === 'string' && r.conventions.trim() ? r.conventions.trim().slice(0, 4000) : undefined
-  return { goal: r.goal.trim(), tasks, maxParallel, retry: r.retry !== false, conventions, integrate: r.integrate !== false, verify: r.verify !== false }
+  const budgetUsd = Number(r.budgetUsd) > 0 ? Number(r.budgetUsd) : undefined
+  return { goal: r.goal.trim(), tasks, maxParallel, retry: r.retry !== false, conventions, integrate: r.integrate !== false, verify: r.verify !== false, budgetUsd }
 }
 
 function hasCycle(tasks: Task[]): boolean {
@@ -130,7 +136,6 @@ function hasCycle(tasks: Task[]): boolean {
 // ---------------------------------------------------------------- models
 
 const RANK: Record<Alias, number> = { haiku: 0, sonnet: 1, opus: 2, fable: 3 }
-export const rankOf = (model: string): number => (/haiku/i.test(model) ? 0 : /sonnet/i.test(model) ? 1 : /opus/i.test(model) ? 2 : /fable|mythos/i.test(model) ? 3 : 2)
 
 /** The alias a task starts on; undefined means the parent's own model. Never above the parent. */
 export function modelFor(task: Task, kind: Kind | undefined, parentModel: string): Alias | undefined {
@@ -156,10 +161,13 @@ export function parallelFor(level: Level, base: number): number {
 // ---------------------------------------------------------------- the board
 
 export const agentNameFor = (taskId: string) => `hmind-${taskId}`
-export const boardDirFor = (root: string, runId: string) => joinPath(joinPath(joinPath(root, '.hmind'), 'runs'), runId)
+export const boardDirFor = (root: string, runId: string) => hmindDir(root, 'runs', runId)
 const boardPath = (dir: string) => joinPath(dir, 'board.md')
 const notesDir = (dir: string) => joinPath(dir, 'notes')
 const notesPath = (dir: string, taskId: string) => joinPath(notesDir(dir), `${taskId}.md`)
+const reportPath = (dir: string, taskId: string) => joinPath(joinPath(dir, 'reports'), `${taskId}.md`)
+/** The run's result as the main model is sent it, kept beside the board. */
+export const resultPath = (dir: string) => joinPath(dir, 'result.md')
 
 const CONTRACT = [
   'Read the board before you start and again before you write your report; it is the one place every task sees.',
@@ -209,9 +217,18 @@ async function writeBoard($: EngineInterface, text: string, dir: string): Promis
 }
 
 async function prepareBoardDir($: EngineInterface, root: string, dir: string): Promise<void> {
-  const ignore = joinPath(joinPath(root, '.hmind'), '.gitignore')
-  if (!(await $.fs.exists(ignore).catch(() => true))) await $.fs.write(ignore, '*\n')
+  await ensureIgnored($, root)
   await $.fs.write(joinPath(notesDir(dir), '.keep'), '')
+}
+
+/** The whole reports of a run, by task id, as the run left them on disk; a task whose file is gone is missing. */
+export async function readReports($: EngineInterface, rec: RunRecord): Promise<Map<string, string>> {
+  const out = new Map<string, string>()
+  for (const t of rec.integration ? [...rec.tasks, rec.integration] : rec.tasks) {
+    const text = await $.fs.read(reportPath(rec.dir, t.id)).catch(() => undefined)
+    if (typeof text === 'string' && text.trim()) out.set(t.id, text)
+  }
+  return out
 }
 
 /** Every notes file of the run, concatenated, for the integrator and the record. */
@@ -303,9 +320,11 @@ export function filesOf(report: string): string[] {
 
 // ---------------------------------------------------------------- running
 
-export type AgentOutcome = { text: string; usage: Usage; model: string; ms: number; error?: string; timedOut?: boolean }
+export type AgentOutcome = { text: string; usage: Usage; model: string; ms: number; error?: string; timedOut?: boolean; /** how many requests `usage` sums */ requests?: number }
 export type Launch = (task: Task, model: Alias | undefined, prompt: string) => Promise<AgentOutcome>
-export type Finished = { text: string; usage?: Usage & { model?: string }; reason: string }
+export type Finished = { text: string; usage?: Usage & { model?: string }; reason: string; /** how many requests the turn made */ requests?: number }
+/** Told as soon as an orchestrated agent has started: its id, the model it runs on, and what it was asked. */
+export type Started = (agent: { id: string; model: string; task: Task; prompt: string; startedAt: number }) => void
 export type Waiter = (o: Finished) => void
 
 export type Progress = { id: string; phase: 'tasks' | 'verify' | 'integrate' | 'finished'; done: number; total: number; running: number; usd: number; text: string }
@@ -316,6 +335,8 @@ export type RunCtx = {
   parentModel: string
   maxParallel: number
   retry: boolean
+  /** stop launching tasks once the run has spent this much (0: no budget) */
+  budgetUsd: number
   launch: Launch
   classify: (task: Task) => Promise<Kind | undefined>
   judgeStatus: (task: Task, report: string) => Promise<Status>
@@ -325,36 +346,85 @@ export type RunCtx = {
 }
 
 /**
+ * Where the end of an agent's turn meets the launcher that awaits it, whichever comes first.
+ * The engine does not run a plugin's own spawn hook for the plugin's own spawn, so nothing names
+ * an orchestrated agent before `$.agent.spawn` answers: an end that arrives with no launcher
+ * listening is kept in `early` for a while, in case one is about to.
+ */
+export type Mailbox = { waiters: Map<string, Waiter>; early: Map<string, Finished> }
+export const newMailbox = (): Mailbox => ({ waiters: new Map(), early: new Map() })
+const EARLY_KEPT = 24
+
+/** Hand an agent's end to its launcher. True when one was waiting for it. */
+export function deliver(box: Mailbox, agentId: string, out: Finished): boolean {
+  const waiter = box.waiters.get(agentId)
+  if (waiter) {
+    box.waiters.delete(agentId)
+    waiter(out)
+    return true
+  }
+  box.early.set(agentId, out)
+  for (const stale of [...box.early.keys()].slice(0, Math.max(0, box.early.size - EARLY_KEPT))) box.early.delete(stale)
+  return false
+}
+
+/**
+ * `value` after `ms`, on a timer. A run lives on after the hook that started it, and a
+ * `$.clock.sleep` belongs to its hook: once that hook has returned the wait may be dropped,
+ * which must never be read as time having passed. A timer runs until it fires or is cancelled.
+ */
+function alarm<T>($: EngineInterface, ms: number, value: T): { fired: Promise<T>; cancel: () => void } {
+  let timer: { cancel: () => void } | undefined
+  const fired = new Promise<T>(resolve => {
+    timer = $.clock.after(ms, () => resolve(value))
+  })
+  return { fired, cancel: () => timer?.cancel() }
+}
+
+/**
  * The launcher behind the orchestrator: spawn through the engine under the task's
  * agent name, wait for the agent's turn to complete (the `turn.complete` hook
- * resolves the waiter by agent id), and stop an agent that runs past the timeout.
+ * delivers it by agent id), and stop an agent that runs past the timeout. A stopped
+ * agent's turn still ends, so its tokens and what it had written are counted.
  */
-export function makeLauncher($: EngineInterface, waiting: Map<string, Waiter>, ours: Set<string>, parentModel: string, timeoutMs: number): Launch {
+export function makeLauncher($: EngineInterface, box: Mailbox, ours: Set<string>, parentModel: string, timeoutMs: number, onStart?: Started): Launch {
   return async (task, model, prompt) => {
     const started = await $.clock.now()
     const label = model ?? parentModel
     ours.add(prompt)
+    let id: string | undefined
     try {
       const r = await $.agent.spawn({ prompt, description: task.description, subagentType: task.subagentType ?? 'general-purpose', name: agentNameFor(task.id), ...(model ? { model } : {}) })
       if (r.deny !== undefined || r.agentId === undefined) {
         return { text: '', usage: ZERO, model: label, ms: (await $.clock.now()) - started, error: r.deny ?? 'the agent did not start' }
       }
-      const id = r.agentId
-      const finished = new Promise<Finished>(resolve => waiting.set(id, resolve))
-      const timer = new AbortController()
-      const out = await Promise.race([finished, $.clock.sleep(timeoutMs, { signal: timer.signal }).then(() => 'timeout' as const, () => 'timeout' as const)])
+      id = r.agentId
+      const agentId = r.agentId
+      onStart?.({ id: agentId, model: r.model, task, prompt, startedAt: started })
+      const early = box.early.get(agentId)
+      const finished = early ? Promise.resolve(early) : new Promise<Finished>(resolve => box.waiters.set(agentId, resolve))
+      const limit = alarm($, timeoutMs, 'timeout' as const)
+      let out: Finished | 'timeout' = await Promise.race([finished, limit.fired])
+      limit.cancel()
       const ms = (await $.clock.now()) - started
-      if (out !== 'timeout') timer.abort()
+      const timedOut = out === 'timeout'
       if (out === 'timeout') {
-        waiting.delete(id)
-        await $.tool.call({ tool: 'TaskStop', task_id: id }).catch(() => undefined)
-        return { text: '', usage: ZERO, model: r.model, ms, timedOut: true }
+        await $.tool.call({ tool: 'TaskStop', task_id: agentId }).catch(() => undefined)
+        const grace = alarm($, 5000, 'timeout' as const)
+        out = await Promise.race([finished, grace.fired])
+        grace.cancel()
+        if (out === 'timeout') return { text: '', usage: ZERO, model: r.model, ms, timedOut: true }
       }
       const { model: ended, ...usage } = out.usage ?? { ...ZERO, model: undefined }
+      if (timedOut) return { text: out.text.trim(), usage, model: ended ?? r.model, ms, timedOut: true, requests: out.requests }
       const error = out.reason === 'aborted' ? 'the agent was aborted' : out.reason === 'error' || out.reason === 'refusal' ? `the agent ended by ${out.reason}` : undefined
-      return { text: out.text.trim(), usage, model: ended ?? r.model, ms, error }
+      return { text: out.text.trim(), usage, model: ended ?? r.model, ms, error, requests: out.requests }
     } finally {
       ours.delete(prompt)
+      if (id !== undefined) {
+        box.waiters.delete(id)
+        box.early.delete(id)
+      }
     }
   }
 }
@@ -375,8 +445,8 @@ async function runTask($: EngineInterface, ctx: RunCtx, task: Task, model: Alias
     const out = await ctx.launch(task, model, prompt(previous))
     ms += out.ms
     usage = addUsage(usage, out.usage)
-    usd += usdOf(out.model, out.usage)
-    parentUsd += usdOf(ctx.parentModel, out.usage)
+    usd += usdOf(out.model, out.usage, out.requests)
+    parentUsd += usdOf(ctx.parentModel, out.usage, out.requests)
     const status: Status = out.timedOut ? 'timeout' : out.error || out.text === '' ? 'failed' : (statusOf(out.text) ?? (await ctx.judgeStatus(task, out.text)))
     last = { text: out.text || out.error || '', status, model: out.model }
     if (status === 'done' || status === 'partial' || !ctx.retry || out.error === 'the agent was aborted') break
@@ -402,6 +472,8 @@ export async function runPlan($: EngineInterface, ctx: RunCtx, plan: Plan, id = 
   const pending = new Set(plan.tasks.map(t => t.id))
   const running = new Map<string, Promise<void>>()
   const limit = Math.max(1, Math.min(ctx.maxParallel, plan.maxParallel ?? ctx.maxParallel))
+  const budget = Math.min(...[ctx.budgetUsd, plan.budgetUsd].filter((b): b is number => typeof b === 'number' && b > 0))
+  let capped = false
   let chain: Promise<void> = Promise.resolve()
   let boardOk = true
   const board = (finished = false) => {
@@ -409,6 +481,10 @@ export async function runPlan($: EngineInterface, ctx: RunCtx, plan: Plan, id = 
     return chain
   }
   const spent = () => [...done.values()].reduce((s, r) => s + r.usd, 0)
+  /** The whole report goes to a file of the run; the store and the main model get the digest. */
+  const keepReport = (r: TaskResult) => {
+    if (boardOk && r.report) chain = chain.then(() => $.fs.write(reportPath(dir, r.id), r.report)).catch(() => undefined)
+  }
   const report = (phase: Progress['phase'] = 'tasks', text?: string) =>
     ctx.progress({ id, phase, done: done.size, total: plan.tasks.length, running: running.size, usd: spent(), text: text ?? `Hmind run ${id}: ${done.size}/${plan.tasks.length} done, ${running.size} running, ${money(spent())}` })
   await prepareBoardDir($, ctx.root, dir).catch(() => undefined)
@@ -434,6 +510,12 @@ export async function runPlan($: EngineInterface, ctx: RunCtx, plan: Plan, id = 
       if (running.size >= limit) break
       pending.delete(tid)
       progressed = true
+      if (spent() >= budget) {
+        capped = true
+        done.set(tid, { ...failed(t, `skipped: the run had spent its budget of ${money(budget)} before this task could start`), status: 'skipped' })
+        live.set(tid, { status: 'skipped' })
+        continue
+      }
       const start = async () => {
         const kind = t.kind ?? (t.model ? undefined : await ctx.classify(t))
         const model = modelFor(t, kind, ctx.parentModel)
@@ -455,6 +537,7 @@ export async function runPlan($: EngineInterface, ctx: RunCtx, plan: Plan, id = 
           .then(
             r => {
               done.set(tid, r)
+              keepReport(r)
             },
             e => {
               done.set(tid, failed(t, `failed: ${String(e).slice(0, 300)}`))
@@ -490,7 +573,7 @@ export async function runPlan($: EngineInterface, ctx: RunCtx, plan: Plan, id = 
     if (v) verify.push({ when: 'before', command: v.command, ok: v.ok, tail: tailOf(v.text) })
   }
   const before = verify[0]
-  if (plan.integrate && changed && (finished >= 2 || (before && !before.ok))) {
+  if (plan.integrate && !capped && changed && (finished >= 2 || (before && !before.ok))) {
     report('integrate', `Hmind run ${id}: integrating ${finished} results on ${ctx.parentModel}`)
     await chain
     const notes = boardOk ? await readNotes($, dir).catch(() => '') : ''
@@ -504,8 +587,11 @@ export async function runPlan($: EngineInterface, ctx: RunCtx, plan: Plan, id = 
     }
   }
   const all = integration ? [...tasks, integration] : tasks
-  const rec: RunRecord = { id, goal: plan.goal, at: new Date().toISOString(), ms: (await $.clock.now()) - started, dir, tasks, integration, verify, usd: all.reduce((s, r) => s + r.usd, 0), parentUsd: all.reduce((s, r) => s + r.parentUsd, 0) }
-  if (integration) done.set('integrate', integration)
+  const rec: RunRecord = { id, goal: plan.goal, at: new Date().toISOString(), ms: (await $.clock.now()) - started, dir, tasks, integration, verify, usd: all.reduce((s, r) => s + r.usd, 0), parentUsd: all.reduce((s, r) => s + r.parentUsd, 0), ...(capped ? { cappedAt: budget } : {}) }
+  if (integration) {
+    done.set('integrate', integration)
+    keepReport(integration)
+  }
   await board(true)
   report('finished', `Hmind run ${id}: finished, ${money(rec.usd)}`)
   return rec
@@ -514,16 +600,18 @@ export async function runPlan($: EngineInterface, ctx: RunCtx, plan: Plan, id = 
 // ---------------------------------------------------------------- memory and text
 
 const RUNS = 'runs'
+/** The store holds 4 MiB in all: a run is remembered by its digests and the head of each report; the whole reports are files of the run. */
+const KEEP_RUNS = 12
+const REPORT_HEAD = 3000
 
 export async function rememberRun($: EngineInterface, rec: RunRecord): Promise<void> {
-  const list = ((await $.store.get(RUNS)) as RunRecord[] | undefined) ?? []
-  const trim = (t: TaskResult): TaskResult => ({ ...t, report: t.report.slice(0, 20000) })
-  list.push({ ...rec, tasks: rec.tasks.map(trim), integration: rec.integration ? trim(rec.integration) : undefined })
-  await $.store.set(RUNS, list.slice(-20))
+  const trim = (t: TaskResult): TaskResult => ({ ...t, report: t.report.length > REPORT_HEAD ? `${t.report.slice(0, REPORT_HEAD)}\n…[${t.report.length - REPORT_HEAD} more characters in the run's reports folder]` : t.report })
+  const slim: RunRecord = { ...rec, tasks: rec.tasks.map(trim), integration: rec.integration ? trim(rec.integration) : undefined }
+  await mutate<RunRecord[]>($, RUNS, asList, list => [...list.map(r => ({ ...r, tasks: r.tasks.map(trim), integration: r.integration ? trim(r.integration) : undefined })), slim].slice(-KEEP_RUNS))
 }
 
 export async function loadRuns($: EngineInterface): Promise<RunRecord[]> {
-  return (((await $.store.get(RUNS)) as RunRecord[] | undefined) ?? []).slice().reverse()
+  return (await peek<RunRecord[]>($, RUNS, asList)).reverse()
 }
 
 export const duration = (ms: number) => (ms < 60000 ? `${Math.round(ms / 1000)}s` : `${Math.floor(ms / 60000)}m${String(Math.round((ms % 60000) / 1000)).padStart(2, '0')}s`)
@@ -535,6 +623,7 @@ function consistencyText(rec: RunRecord): string {
   const lines: string[] = []
   for (const v of rec.verify) lines.push(`verification ${v.when} integration: \`${v.command}\` ${v.ok ? 'PASSED' : 'FAILED'}${v.ok ? '' : `\n${v.tail}`}`)
   if (rec.integration) lines.push(`integrator: ${rec.integration.status} on ${rec.integration.model} (${money(rec.integration.usd)})\n${rec.integration.digest}`)
+  if (rec.cappedAt !== undefined) lines.push(`budget: the run stopped launching tasks at its budget of ${money(rec.cappedAt)}, and no integration pass ran`)
   if (lines.length === 0) lines.push(rec.tasks.some(t => t.files.length) ? 'no verification command is known for this project and no integration pass ran' : 'no files were changed, so no verification or integration pass ran')
   return `## Consistency\n${lines.join('\n\n')}`
 }
@@ -554,11 +643,11 @@ export function runsText(runs: RunRecord[]): string {
     .join('\n')}`
 }
 
-export function runDetail(rec: RunRecord): string {
+export function runDetail(rec: RunRecord, whole: Map<string, string> = new Map()): string {
   const all = rec.integration ? [...rec.tasks, rec.integration] : rec.tasks
   return [
     `run ${rec.id}: "${rec.goal}" (${rec.at.slice(0, 16).replace('T', ' ')}, ${duration(rec.ms)}, ${money(rec.usd)}); board: ${rec.dir}`,
-    ...all.map(t => `## ${t.id}: ${t.status} on ${t.model}, ${t.attempts} attempt(s), ${duration(t.ms)}, ${money(t.usd)}${t.files.length ? `; files: ${t.files.join(', ')}` : ''}\n${t.report || t.digest}`),
+    ...all.map(t => `## ${t.id}: ${t.status} on ${t.model}, ${t.attempts} attempt(s), ${duration(t.ms)}, ${money(t.usd)}${t.files.length ? `; files: ${t.files.join(', ')}` : ''}\n${whole.get(t.id) || t.report || t.digest}`),
     consistencyText(rec),
   ].join('\n\n')
 }

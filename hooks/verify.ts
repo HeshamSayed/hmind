@@ -9,6 +9,8 @@ import type { EngineInterface } from 'claude-code'
 import { isWindowsPath, joinPath, pythonFor, wrapperFor } from './platform'
 
 const PLACEHOLDER = /no test specified/i
+/** Files that say a project is a Python one; a `tests` folder beside one of them means pytest. */
+const PYTHON_MARKERS = ['pytest.ini', 'conftest.py', 'pyproject.toml', 'setup.py', 'setup.cfg', 'tox.ini', 'requirements.txt', 'Pipfile']
 
 /** The three file-system reads detection needs; the engine's `$.fs` in a session, a fake in tests. */
 export type VerifyFs = {
@@ -42,9 +44,7 @@ export async function detectWith(fs: VerifyFs, root: string): Promise<string | u
       /* unreadable manifest: try the others */
     }
   }
-  if ((await has(fs, root, 'pytest.ini')) || (await has(fs, root, 'tests')) || (await has(fs, root, 'test')) || (await has(fs, root, 'conftest.py'))) {
-    return `${pythonFor(win)} -m pytest -q -x --no-header -p no:cacheprovider`
-  }
+  // A manifest names the toolchain; a bare `tests` folder does not (Rust, Go and PHP projects have one too).
   if (await has(fs, root, 'Cargo.toml')) return 'cargo test -q'
   if (await has(fs, root, 'go.mod')) return 'go test ./...'
   if (await has(fs, root, 'pubspec.yaml')) return 'flutter test'
@@ -56,6 +56,11 @@ export async function detectWith(fs: VerifyFs, root: string): Promise<string | u
   if (await has(fs, root, 'pom.xml')) {
     const wrapped = (await has(fs, root, 'mvnw')) || (await has(fs, root, 'mvnw.cmd'))
     return `${wrapped ? wrapperFor(win, 'mvnw', 'mvnw.cmd') : 'mvn'} -q test`
+  }
+  let python = false
+  for (const marker of PYTHON_MARKERS) python ||= await has(fs, root, marker)
+  if (python && ((await has(fs, root, 'pytest.ini')) || (await has(fs, root, 'conftest.py')) || (await has(fs, root, 'tests')) || (await has(fs, root, 'test')))) {
+    return `${pythonFor(win)} -m pytest -q -x --no-header -p no:cacheprovider`
   }
   if (await anyNamed(fs, root, n => /\.(sln|csproj|fsproj)$/i.test(n))) return 'dotnet test'
   if (await has(fs, root, 'Makefile')) {
@@ -77,10 +82,16 @@ export function detectVerifyCommand($: EngineInterface, root: string): Promise<s
 
 export type VerifyResult = { ok: boolean; text: string; denied?: string }
 
+/** A test runner that watches when it thinks a person is there runs once under CI. */
+const JS_RUNNER = /^(npm|pnpm|yarn|bun)\s/
+
 /** Run the command through the session's own Bash tool (permissions and hooks included). */
 export async function runVerify($: EngineInterface, command: string): Promise<VerifyResult> {
-  const ran = await $.tool.call({ tool: 'Bash', command, timeout: 300000, description: 'Hmind verification run' })
+  const ran = await $.tool.call({ tool: 'Bash', command: JS_RUNNER.test(command) ? `CI=1 ${command}` : command, timeout: 300000, description: 'Hmind verification run' })
   if (ran.deny !== undefined) return { ok: false, text: '', denied: ran.deny }
-  const text = typeof ran.text === 'string' ? ran.text : JSON.stringify(ran.result ?? '').slice(0, 20000)
-  return { ok: ran.isError === undefined, text }
+  if (typeof ran.text === 'string') return { ok: ran.isError === undefined, text: ran.text }
+  // A hook above (Hmind's own trim among them) answered with a record of its own: read the streams, not the record's JSON.
+  const rec = ran.result as { stdout?: unknown; stderr?: unknown } | undefined
+  const streams = [rec?.stdout, rec?.stderr].filter((x): x is string => typeof x === 'string' && x.trim() !== '').join('\n')
+  return { ok: ran.isError === undefined, text: streams || JSON.stringify(ran.result ?? '').slice(0, 20000) }
 }

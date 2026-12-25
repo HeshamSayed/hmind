@@ -1,5 +1,5 @@
 // Approximates the Claude tier on the same cases with one batched `claude -p` call per kind.
-// Usage: node haiku.mts [model alias]
+// Usage: node eval/claude.mts [model alias]
 import { spawnSync } from 'node:child_process'
 import { cases as baseCases, report, tally } from './cases.mts'
 import { agentCases } from './cases-agents.mts'

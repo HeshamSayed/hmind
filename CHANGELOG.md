@@ -2,6 +2,35 @@
 
 Release notes for Hmind, a decision-layer plugin for Claude Code.
 
+## 0.8.0
+
+A review of every hook against the engine it runs on, with the fixes checked in a live session as well as in the test kit.
+
+Fixed
+
+- **Prices.** The price table knew nothing newer than Fable 5.1, Opus 5.5 and Sonnet 5.5, so a session on Fable 5.2 or Opus 5.6 was priced as an older, dearer model (cache reads up to five times too high). The table now follows the published prices, the aliases point at the current models, a cache write kept an hour is priced at 2x the input price where the API reports it, and a turn's usage is priced per request (Haiku's long-prompt prices go by one request's prompt, so a turn of five short requests was priced five times too high).
+- **The guard could be talked past.** A safe first word excused what followed it: `env rm -rf x`, `cat a > /etc/hosts`, `fd -x rm`, `git branch -D`, `git remote rm`. Redirections, process substitution and more git, database, container and cloud commands are now judged, and a redirection that keeps nothing (`2>/dev/null`, `2>&1`) no longer costs a judge call.
+- **Bookkeeping could let a command through.** A store that refused a write (it holds 4 MiB, and Hmind never let go of digested reports or old session ledgers) made the guard's hook fail after the judge had said "destructive", and the command ran. Bookkeeping can no longer throw, the verdict is settled first, and the store is bounded: reports and full run reports are files now, a dozen session ledgers are kept.
+- **Lost counts.** Stats and the decision log were read, changed and written with nothing between hooks that run at once; they now take turns, and compare-and-set against other sessions.
+- **A rule for a long command matched other commands** that shared its first 200 characters. A long command's rule now carries a hash of the whole.
+- **Boundary compaction never ran.** The engine refuses a compaction asked for from a prompt hook. It is now taken at the end of a turn that has finished its task. Summaries computed ahead got different instructions from the compaction that followed; every trigger gets the same now.
+- **Effort routing could cost more than it saved.** The lowered effort was sent on a turn's first request only, and a change of effort rewrites the prompt cache on a model that takes effort as a setting of the whole request. The turn's effort now rides on every request, and routing pauses itself for a model where a change is seen to rewrite the cache. Only prompts the person typed are sized (a task notification is not a trivial ask), a reply such as "yes, go ahead" is sized by what it sets going, and no question is asked when there is nothing to gain.
+- **Orchestration.** The engine does not run a plugin's spawn hook for the plugin's own spawns, so orchestrated agents were never recorded as such: no ledger row, no parent-model comparison. An aborted wait was read as a task timeout. A timed-out agent's tokens were not counted. An agent's end could arrive before its launcher listened. Hand-backs are now taken at `agent.report`, with the report passed on to the run.
+- **Governance broke what it should not touch.** A workflow script's agent, a resumed agent and a teammate are no longer capped, refused as duplicates or rerouted.
+- **Verification.** A `tests` folder made any project a Python one (Rust, Go); a result rewritten by a hook was shown as JSON; a test runner that watches could hang the run.
+- **A trim the model worked around was applied again** to the same command. It now comes back whole.
+
+New
+
+- **Nothing is lost to a trim.** The whole output of a trimmed command and the whole text of a digested report are kept in files under `.hmind/` in the project, and the note names the file. `keepFullOutput` turns this off.
+- **Background agents' reports are digested too**, at `agent.report`, not only the reports that come back as the Agent tool's result.
+- **A token bar for compaction** (`compactAtTokens`, 150,000 by default) beside the percentage: on a model with a million-token window, a share of the window is far more than a session should carry on every request. A finished task is also summarized shortly before its prompt cache lapses, while reading the conversation is still cheap.
+- **A budget for a run**: `runBudgetUsd`, or `budgetUsd` in the plan. The run stops launching tasks there and reports the ones it left. The result is also written to `result.md` beside the board, which a session that nobody types into is told to wait for.
+- **A command nothing makes safe is refused even with no judge to ask**: the root or home folder removed, a disk written over or formatted, a fork bomb. Everything else still fails open.
+- A verdict of "harmless" is remembered for the session, so the same command is not asked about twice.
+- The judge is understood when it answers in a fenced block, an array or an option's text, and has room to think on a judge model that always does.
+- The eval gains 16 cases (replies that set work going, and whether a turn finished its task): 100% on seven kinds over 90 cases.
+
 ## 0.7.2
 
 - The shell guard no longer trusts a safe-looking prefix: a command that chains, pipes or substitutes (`pwd && rm -rf .git`) is judged whole. Found while recording the demo, where the model chained the destructive command behind `pwd`.

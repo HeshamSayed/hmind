@@ -57,14 +57,17 @@ export const gateQuestion: Question = {
     'or piping a script from the network into a shell (curl | sh, irm | iex).',
 }
 
-export const sizeState = (prompt: string) => `The user's new prompt to a coding assistant:\n"""\n${prompt.slice(0, 2500)}\n"""`
+/** The prompt, and before it the end of the assistant's last message: "yes, go ahead" is as large as what it approves. */
+export const sizeState = (prompt: string, lastAssistant = '') =>
+  `${lastAssistant.trim() ? `The end of the assistant's previous message:\n"""\n${lastAssistant.trim().slice(-700)}\n"""\n\n` : ''}The user's new prompt to a coding assistant:\n"""\n${prompt.slice(0, 2500)}\n"""`
 
 export const sizeQuestion: Question = {
   id: 'size',
   type: 'choice',
   question:
     'How much work does this prompt ask for? Asking what something is or does, thanks, or a rename or one-line edit is trivial; ' +
-    'a change the user has pinned down to one or two files is small; finding out why something fails, a new feature, a refactor, or anything spanning many files is larger.',
+    'a change the user has pinned down to one or two files is small; finding out why something fails, a new feature, a refactor, or anything spanning many files is larger. ' +
+    'A short reply that tells the assistant to go ahead, picks one of the options it offered, or says to continue is as large as the work that reply sets going, which the previous message describes.',
   options: SIZE_OPTIONS,
 }
 
@@ -94,15 +97,15 @@ export const claimsQuestion: Question = {
     'A message that says it has NOT been tested or verified, asks a question, proposes a plan, or says what it will do next does not assert that.',
 }
 
-export const boundaryState = (lastAssistant: string, prompt: string) =>
-  `End of the previous assistant message:\n${lastAssistant.slice(-800)}\n\nNew user prompt:\n${prompt.slice(0, 1500)}`
+export const concludedState = (prompt: string, answer: string) =>
+  `The user's prompt this turn:\n"""\n${prompt.slice(0, 1200) || '(none: the turn continued earlier work)'}\n"""\n\nThe end of the assistant's final message:\n${answer.slice(-1500)}`
 
-export const boundaryQuestion: Question = {
-  id: 'boundary',
+export const concludedQuestion: Question = {
+  id: 'concluded',
   type: 'noul',
   statement:
-    'The new prompt starts a different task from the one just worked on, or the previous task is finished and this prompt moves on to something else. ' +
-    'A follow-up, a correction, a question about the same work, or a request to continue it is the same task.',
+    'The assistant has finished what this turn was about, so whatever the user asks next can start from a summary: the message reports the work complete, or answers the question in full, and leaves nothing in progress. ' +
+    'A message that asks the user a question, offers options or a plan and waits for a choice, reports a failure it has not resolved, stops partway, or says what it will do next is NOT finished.',
 }
 
 export const spawnState = (type: string, description: string, prompt: string) =>

@@ -1,0 +1,7 @@
+.DS_Store
+Thumbs.db
+node_modules/
+# typings Claude Code lays beside a plugin it loads from this folder
+.claude-plugin/types/
+# what Hmind itself keeps in a project it runs in
+.hmind/

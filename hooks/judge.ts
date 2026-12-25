@@ -8,6 +8,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import { recordModelCall } from './ledger'
+import { asList, mutate, peek } from './store'
 
 export type Question =
   | { id: string; type: 'noul'; statement: string }
@@ -74,7 +75,40 @@ function answerFrom(q: Question, options: readonly string[], probs: number[], ms
   return { id: q.id, type: q.type, choice: options[best] ?? '', probabilities, confidence: round(top), tier: 'claude', ms, why }
 }
 
-async function claudeAnswers($: EngineInterface, cfg: JudgeConfig, state: string, questions: Question[]): Promise<Map<string, Answer>> {
+/**
+ * Every JSON object in a reply: one per line as asked, and also what a model writes instead
+ * (a fenced block, one array, one object spread over lines, an object wrapping `answers`).
+ */
+export function objectsIn(text: string): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = []
+  const take = (v: unknown): void => {
+    if (Array.isArray(v)) v.forEach(take)
+    else if (v && typeof v === 'object') {
+      const o = v as Record<string, unknown>
+      if (Array.isArray(o.answers)) o.answers.forEach(take)
+      else out.push(o)
+    }
+  }
+  const body = text.replace(/```[a-z]*/gi, '').trim()
+  try {
+    take(JSON.parse(body))
+    if (out.length > 0) return out
+  } catch {
+    /* not one JSON value: read it line by line */
+  }
+  for (const line of body.split('\n')) {
+    const m = line.match(/\{.*\}/)
+    if (!m) continue
+    try {
+      take(JSON.parse(m[0]))
+    } catch {
+      /* a line that is not JSON answers nothing */
+    }
+  }
+  return out
+}
+
+async function claudeAnswers($: EngineInterface, cfg: JudgeConfig, state: string, questions: Question[], timeoutMs: number): Promise<Map<string, Answer>> {
   const started = await $.clock.now()
   const spec = questions
     .map(q => {
@@ -87,31 +121,28 @@ async function claudeAnswers($: EngineInterface, cfg: JudgeConfig, state: string
     'For every question output exactly one JSON object on its own line: {"id":"<id>","answer":"<option letter>","confidence":<0..1>,"why":"<at most 12 words>"}. ' +
     'confidence is the probability that your answer is right. No prose, no markdown, nothing but the JSON lines.'
   const prompt = `STATE:\n${state}\n\nQUESTIONS:\n${spec}\n\nAnswer every id, one JSON object per line.`
-  const r = await $.model.complete({ model: cfg.judgeModel, system, prompt, effort: 'low', maxTokens: 60 + 60 * questions.length, timeoutMs: cfg.timeoutMs })
-  await recordModelCall($, 'judge', cfg.judgeModel, r.usage).catch(() => undefined)
+  // The cap is room, not spend: a judge model that thinks before it answers draws on it too, and a reply cut short answers nothing.
+  const r = await $.model.complete({ model: cfg.judgeModel, system, prompt, effort: 'low', maxTokens: 300 + 100 * questions.length, timeoutMs })
+  await recordModelCall($, 'judge', r.isAnswered ? (r.model ?? cfg.judgeModel) : cfg.judgeModel, r.usage).catch(() => undefined)
   const out = new Map<string, Answer>()
   if (!r.isAnswered) return out
   const ms = (await $.clock.now()) - started
-  for (const line of r.text.split('\n')) {
-    const m = line.match(/\{.*\}/)
-    if (!m) continue
-    let parsed: { id?: string; answer?: string; confidence?: number; why?: string }
-    try {
-      parsed = JSON.parse(m[0])
-    } catch {
-      continue
-    }
-    const q = questions.find(x => x.id === parsed.id)
-    if (!q || typeof parsed.answer !== 'string') continue
+  for (const parsed of objectsIn(r.text)) {
+    const q = questions.find(x => x.id === String(parsed.id)) ?? (questions.length === 1 ? questions[0] : undefined)
+    if (!q || out.has(q.id) || (typeof parsed.answer !== 'string' && typeof parsed.answer !== 'number')) continue
+    const given = String(parsed.answer).trim()
     const options = optionsOf(q)
-    const letter = parsed.answer.trim().toUpperCase().slice(0, 1)
-    let idx = LETTERS.indexOf(letter)
-    if (idx < 0 || idx >= options.length) idx = options.findIndex(o => o.toLowerCase() === parsed.answer!.trim().toLowerCase())
+    // A letter stands alone or before `)`, `.` or `:`; an option's own text may begin with one ("a small change").
+    const letter = given.match(/^\(?([A-J])(?:[).:]|$)/i)?.[1]
+    let idx = letter ? LETTERS.indexOf(letter.toUpperCase()) : -1
+    if (idx < 0 && q.type === 'noul' && /^(true|false)$/i.test(given)) idx = /^true$/i.test(given) ? 0 : 1
+    if (idx < 0 || idx >= options.length) idx = options.findIndex(o => o.toLowerCase() === given.toLowerCase())
+    if (idx < 0 || idx >= options.length) idx = options.findIndex(o => o.toLowerCase().startsWith(given.toLowerCase()) && given.length >= 2)
     if (idx < 0) continue
     const conf = clamp(Number(parsed.confidence ?? 0.8), 0.5, 0.99)
     const rest = options.length > 1 ? (1 - conf) / (options.length - 1) : 0
     const probs = options.map((_, i) => (i === idx ? conf : rest))
-    out.set(q.id, answerFrom(q, options, probs, ms, parsed.why))
+    out.set(q.id, answerFrom(q, options, probs, ms, typeof parsed.why === 'string' ? parsed.why.slice(0, 160) : undefined))
   }
   return out
 }
@@ -122,15 +153,15 @@ const none = (q: Question | undefined): Answer => ({ id: q?.id ?? '?', type: q?.
  * Answer typed questions over one state. Never throws: a question nobody could
  * answer comes back with tier 'none' and confidence 0.
  */
-export async function decide($: EngineInterface, cfg: JudgeConfig, state: string, questions: Question[]): Promise<Answer[]> {
+export async function decide($: EngineInterface, cfg: JudgeConfig, state: string, questions: Question[], timeoutMs = cfg.timeoutMs): Promise<Answer[]> {
   const clipped = state.length > 24000 ? `${state.slice(0, 16000)}\n…[${state.length - 20000} chars omitted]…\n${state.slice(-4000)}` : state
-  const m = await claudeAnswers($, cfg, clipped, questions).catch(() => new Map<string, Answer>())
+  const m = await claudeAnswers($, cfg, clipped, questions, timeoutMs).catch(() => new Map<string, Answer>())
   return questions.map(q => m.get(q.id) ?? none(q))
 }
 
 /** `decide` for a single question: always one Answer back. */
-export async function decideOne($: EngineInterface, cfg: JudgeConfig, state: string, questions: Question[]): Promise<Answer> {
-  const [a] = await decide($, cfg, state, questions)
+export async function decideOne($: EngineInterface, cfg: JudgeConfig, state: string, questions: Question[], timeoutMs = cfg.timeoutMs): Promise<Answer> {
+  const [a] = await decide($, cfg, state, questions, timeoutMs)
   return a ?? none(questions[0])
 }
 
@@ -163,6 +194,16 @@ export type Stats = {
   agentsDeduped: number
   reportsDigested: number
   handbacksDropped: number
+  /** risky commands passed on a verdict the judge already gave this session */
+  gateCached: number
+  /** commands refused with no judge to ask, because nothing makes them safe */
+  refusedOutright: number
+  /** full outputs and reports kept in a file beside what the model was given */
+  outputsKept: number
+  /** boundary compactions taken shortly before the prompt cache lapsed, with the person away */
+  compactionsCold: number
+  /** orchestrated runs that stopped launching tasks at their budget */
+  runsCapped: number
 }
 
 export const emptyStats = (): Stats => ({
@@ -189,28 +230,35 @@ export const emptyStats = (): Stats => ({
   agentsDeduped: 0,
   reportsDigested: 0,
   handbacksDropped: 0,
+  gateCached: 0,
+  refusedOutright: 0,
+  outputsKept: 0,
+  compactionsCold: 0,
+  runsCapped: 0,
 })
 
-export async function loadStats($: EngineInterface): Promise<Stats> {
-  const raw = (await $.store.get('stats')) as Partial<Stats> | undefined
-  return { ...emptyStats(), ...(raw ?? {}) }
+const STATS = 'stats'
+const RECENT = 'recent'
+const asStats = (raw: unknown): Stats => ({ ...emptyStats(), ...(raw && typeof raw === 'object' ? (raw as Partial<Stats>) : {}) })
+
+export function loadStats($: EngineInterface): Promise<Stats> {
+  return peek($, STATS, asStats)
 }
 
+/** Change the stats: one writer at a time, and never a throw (a count is not worth a hook). */
 export async function bumpStats($: EngineInterface, fn: (s: Stats) => void): Promise<Stats> {
-  const s = await loadStats($)
-  fn(s)
-  await $.store.set('stats', s)
-  return s
+  return (await mutate($, STATS, asStats, fn)) ?? emptyStats()
 }
 
-/** Count a batch of answers and what they took. */
-export async function recordAnswers($: EngineInterface, answers: Answer[]): Promise<void> {
+/** Count a batch of answers and what they took, with whatever else the decision changed. */
+export async function recordAnswers($: EngineInterface, answers: Answer[], also?: (s: Stats) => void): Promise<void> {
   await bumpStats($, s => {
     for (const a of answers) {
       s.decisions += 1
       if (a.tier === 'none') s.unanswered += 1
       else s.claudeMs += a.ms
     }
+    also?.(s)
   })
 }
 
@@ -225,23 +273,26 @@ export type DecisionRecord = {
 
 /** Keep the last 200 decisions in the store for `/hmind log`. */
 export async function remember($: EngineInterface, rec: DecisionRecord): Promise<void> {
-  const list = ((await $.store.get('recent')) as DecisionRecord[] | undefined) ?? []
-  list.push(rec)
-  await $.store.set('recent', list.slice(-200))
+  await mutate<DecisionRecord[]>($, RECENT, asList, list => [...list, rec].slice(-200))
+}
+
+export function recentDecisions($: EngineInterface): Promise<DecisionRecord[]> {
+  return peek<DecisionRecord[]>($, RECENT, asList)
 }
 
 export async function markOutcome($: EngineInterface, id: string, outcome: 'right' | 'wrong'): Promise<boolean> {
-  const list = ((await $.store.get('recent')) as DecisionRecord[] | undefined) ?? []
-  const rec = list.find(r => r.id === id)
-  if (!rec) return false
-  rec.outcome = outcome
-  await $.store.set('recent', list)
-  return true
+  let found = false
+  await mutate<DecisionRecord[]>($, RECENT, asList, list => {
+    const rec = list.find(r => r.id === id)
+    found = rec !== undefined
+    if (rec) rec.outcome = outcome
+  })
+  return found
 }
 
 /** Accuracy and calibration over the decisions that have an outcome. */
 export async function calibration($: EngineInterface): Promise<{ labeled: number; accuracy: number; ece: number }> {
-  const list = ((await $.store.get('recent')) as DecisionRecord[] | undefined) ?? []
+  const list = await recentDecisions($)
   const labeled = list.filter(r => r.outcome && r.answers.length > 0)
   if (labeled.length === 0) return { labeled: 0, accuracy: 0, ece: 0 }
   const bins = new Map<number, { n: number; conf: number; right: number }>()

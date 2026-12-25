@@ -26,7 +26,7 @@ const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0
 
 async function compress($: EngineInterface, cfg: JudgeConfig, system: string, prompt: string, maxTokens: number): Promise<string | undefined> {
   const r = await $.model.complete({ model: cfg.judgeModel, system, prompt, effort: 'low', maxTokens, timeoutMs: 25000 })
-  await recordModelCall($, 'digest', cfg.judgeModel, r.usage).catch(() => undefined)
+  await recordModelCall($, 'digest', r.isAnswered ? (r.model ?? cfg.judgeModel) : cfg.judgeModel, r.usage).catch(() => undefined)
   if (!r.isAnswered || r.text.trim().length < 10) return undefined
   return r.text.trim()
 }

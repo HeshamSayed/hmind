@@ -1,11 +1,12 @@
 // The usage ledger: every model call the session makes, by who made it and on which model,
 // with the tokens it cost at list price, and the tokens Hmind kept out of the context window, priced by what re-reading them would have cost.
-// Two copies live in the store: this session's (keyed by when it began) and all sessions'.
+// Two copies live in the store: this session's (keyed by when it began) and all sessions'. The last dozen sessions are kept.
 
 import type { EngineInterface } from 'claude-code'
 
 import { fmt, money, priceOf, resolveModel, usdOf } from './pricing'
 import type { Usage } from './pricing'
+import { asList, drop, mutate, peek, put } from './store'
 
 export type Who = 'main' | 'subagent' | 'routed' | 'orchestrated' | 'compact' | 'judge' | 'digest'
 
@@ -26,7 +27,7 @@ export type Ledger = {
   since: string
   lines: Record<string, Line>
   avoided: {
-    /** tokens currently kept out of the live window (reset by a compaction) */
+    /** tokens currently kept out of the live window (reset by a compaction); a session's own, 0 in the all-sessions copy */
     tokens: number
     /** of those, not yet charged their first re-read at the cache-write rate */
     fresh: number
@@ -43,8 +44,13 @@ export type Ledger = {
 }
 
 const ALL = 'ledger'
+const SESSIONS = 'ledger:sessions'
+const KEEP_SESSIONS = 12
 let sessionKey = 'ledger:session'
-let chain: Promise<void> = Promise.resolve()
+/** main-loop requests counted in memory: a store write on every model request would sit on the hottest path */
+let pending = { n: 0, model: '' }
+/** whether the session's cache writes are kept an hour, which sets what a trimmed token would have cost to carry */
+let hourCache = false
 
 export const emptyLedger = (): Ledger => ({
   since: new Date().toISOString(),
@@ -54,41 +60,51 @@ export const emptyLedger = (): Ledger => ({
   notPriced: { effortLowered: 0, compactions: 0 },
 })
 
-/** Name this session's ledger; `startedAt` stays the same across a resume. */
-export function setLedgerSession(key: string): void {
+const shape = (raw: unknown): Ledger => {
+  const e = emptyLedger()
+  if (!raw || typeof raw !== 'object') return e
+  const r = raw as Partial<Ledger>
+  return { ...e, ...r, lines: { ...(r.lines ?? {}) }, avoided: { ...e.avoided, ...(r.avoided ?? {}) }, notPriced: { ...e.notPriced, ...(r.notPriced ?? {}) } }
+}
+
+/** Name this session's ledger (`startedAt` stays the same across a resume) and let go of the ledgers of sessions long past. */
+export async function openLedger($: EngineInterface, key: string): Promise<void> {
   sessionKey = `ledger:${key}`
+  pending = { n: 0, model: '' }
+  const mine = sessionKey
+  const keep = await mutate<string[]>($, SESSIONS, asList, list => [...list.filter(k => k !== mine), mine].slice(-KEEP_SESSIONS))
+  if (!keep) return
+  const keys = await $.store.keys().catch(() => [] as string[])
+  await drop($, keys.filter(k => k.startsWith('ledger:') && k !== SESSIONS && !keep.includes(k)))
+}
+
+/** Cache writes of this session are kept `ttl`: an hour costs 2x the input price to write, five minutes 1.25x. */
+export function setCacheLifetime(ttl: string | undefined): void {
+  hourCache = ttl === '1h'
 }
 
 export async function loadLedger($: EngineInterface, scope: 'session' | 'all'): Promise<Ledger> {
-  const raw = (await $.store.get(scope === 'all' ? ALL : sessionKey)) as Partial<Ledger> | undefined
-  const e = emptyLedger()
-  if (!raw) return e
-  return { ...e, ...raw, lines: raw.lines ?? {}, avoided: { ...e.avoided, ...(raw.avoided ?? {}) }, notPriced: { ...e.notPriced, ...(raw.notPriced ?? {}) } }
+  await flushRequests($)
+  return peek($, scope === 'all' ? ALL : sessionKey, shape)
 }
 
 export async function clearLedgers($: EngineInterface): Promise<void> {
-  await $.store.set(ALL, emptyLedger())
-  await $.store.set(sessionKey, emptyLedger())
+  pending = { n: 0, model: pending.model }
+  await put($, ALL, emptyLedger())
+  await put($, sessionKey, emptyLedger())
 }
 
-/** Apply one change to both ledgers, serialized so hooks running at once never lose an increment. */
-export function updateLedger($: EngineInterface, fn: (l: Ledger) => void): Promise<void> {
-  const run = async () => {
-    for (const scope of ['session', 'all'] as const) {
-      const l = await loadLedger($, scope)
-      fn(l)
-      await $.store.set(scope === 'all' ? ALL : sessionKey, l)
-    }
-  }
-  chain = chain.then(run, run).catch(() => undefined)
-  return chain
+/** Apply one additive change to both ledgers. Never throws: a ledger that cannot be written loses the entry, not the hook. */
+export async function updateLedger($: EngineInterface, fn: (l: Ledger) => void): Promise<void> {
+  await Promise.all([mutate($, sessionKey, shape, fn), mutate($, ALL, shape, fn)])
 }
 
 /** One Claude call (or a turn of `calls` requests) by `who` on `model`; `insteadOf` prices the counterfactual for a routed subagent. */
 export async function recordModelCall($: EngineInterface, who: Who, model: string, u: Usage, calls = 1, insteadOf?: string): Promise<void> {
   const id = resolveModel(model)
-  const usd = usdOf(id, u)
-  const insteadUsd = insteadOf ? usdOf(resolveModel(insteadOf), u) : 0
+  const usd = usdOf(id, u, calls)
+  const insteadUsd = insteadOf ? usdOf(resolveModel(insteadOf), u, calls) : 0
+  if (who === 'main') await flushRequests($)
   await updateLedger($, l => {
     const key = `${who}|${id}`
     const line = (l.lines[key] ??= { who, model: id, calls: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, usd: 0, insteadUsd: 0 })
@@ -102,32 +118,82 @@ export async function recordModelCall($: EngineInterface, who: Who, model: strin
   })
 }
 
-/** Characters of tool output Hmind kept out of the window (about 4 characters per token). */
+/** Characters of output Hmind kept out of the window (about 4 characters per token). */
 export async function recordAvoided($: EngineInterface, chars: number): Promise<void> {
   const tokens = Math.round(chars / 4)
-  await updateLedger($, l => {
+  await flushRequests($)
+  await mutate($, sessionKey, shape, l => {
     l.avoided.tokens += tokens
     l.avoided.fresh += tokens
     l.avoided.total += tokens
   })
+  await mutate($, ALL, shape, l => {
+    l.avoided.total += tokens
+  })
 }
 
-/** A main-loop request on `model`: the avoided tokens would have ridden along, written once, then read from the cache. */
-export async function recordRequest($: EngineInterface, model: string): Promise<void> {
+/**
+ * Characters kept out of a subagent's window. Its later requests are not the main loop's to count,
+ * so this is priced as the one cache write it would have cost on `model`: a floor, not the whole saving.
+ */
+export async function recordAvoidedOnce($: EngineInterface, chars: number, model: string): Promise<void> {
+  const tokens = Math.round(chars / 4)
   const p = priceOf(model)
+  const usd = p ? (tokens * (hourCache ? p.cacheWrite1h : p.cacheWrite)) / 1e6 : 0
   await updateLedger($, l => {
-    l.requests += 1
+    l.avoided.total += tokens
+    l.avoided.usd += usd
+  })
+}
+
+/** A main-loop request on `model`, counted in memory until the next ledger write. */
+export function noteRequest(model: string): void {
+  pending = { n: pending.n + 1, model }
+}
+
+/**
+ * Write the requests counted since the last flush. The avoided tokens would have ridden along on each:
+ * written to the cache once, then read from it. What is live belongs to this session alone, so the
+ * all-sessions ledger takes the amounts this one came to.
+ */
+export async function flushRequests($: EngineInterface): Promise<void> {
+  if (pending.n === 0) return
+  const { n, model } = pending
+  pending = { n: 0, model }
+  const p = priceOf(model)
+  let rereadTokens = 0
+  let usd = 0
+  await mutate($, sessionKey, shape, l => {
+    rereadTokens = 0
+    usd = 0
+    l.requests += n
     if (l.avoided.tokens <= 0) return
-    l.avoided.rereads += 1
-    l.avoided.rereadTokens += l.avoided.tokens
-    if (p) l.avoided.usd += (l.avoided.fresh * p.cacheWrite + (l.avoided.tokens - l.avoided.fresh) * p.cacheRead) / 1e6
+    rereadTokens = n * l.avoided.tokens
+    if (p) usd = (l.avoided.fresh * (hourCache ? p.cacheWrite1h : p.cacheWrite) + (l.avoided.tokens - l.avoided.fresh) * p.cacheRead + (n - 1) * l.avoided.tokens * p.cacheRead) / 1e6
+    l.avoided.rereads += n
+    l.avoided.rereadTokens += rereadTokens
+    l.avoided.usd += usd
     l.avoided.fresh = 0
   })
+  await mutate($, ALL, shape, l => {
+    l.requests += n
+    if (rereadTokens <= 0) return
+    l.avoided.rereads += n
+    l.avoided.rereadTokens += rereadTokens
+    l.avoided.usd += usd
+  })
+}
+
+/** A main-loop request on `model`, written at once. */
+export async function recordRequest($: EngineInterface, model: string): Promise<void> {
+  noteRequest(model)
+  await flushRequests($)
 }
 
 /** After a compaction the trimmed output would have been summarized away anyway. */
 export async function resetAvoided($: EngineInterface): Promise<void> {
-  await updateLedger($, l => {
+  await flushRequests($)
+  await mutate($, sessionKey, shape, l => {
     l.avoided.tokens = 0
     l.avoided.fresh = 0
   })
@@ -186,6 +252,6 @@ export function ledgerText(l: Ledger, x: LedgerExtras): string {
   )
   out.push(`  Hmind's own Claude calls: ${money(s.ownUsd)}`)
   out.push(`  net ≈ ${money(Math.abs(net))} ${net >= 0 ? 'saved' : 'spent'}; not priced: effort lowered on ${l.notPriced.effortLowered} turns, ${l.notPriced.compactions} boundary compactions`)
-  out.push('  List API prices per model, cache writes at the 5-minute rate; on a subscription this is plan usage, not a bill.')
+  out.push('  An estimate at list API prices; a cache write is priced by how long it is kept where the API says, else at the 5-minute rate. On a subscription this is plan usage, not a bill.')
   return out.join('\n')
 }
