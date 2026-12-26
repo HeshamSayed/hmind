@@ -4,6 +4,7 @@
 
 import type { EngineInterface } from 'claude-code'
 
+import { localTime } from './platform'
 import { fmt, money, priceOf, resolveModel, usdOf } from './pricing'
 import type { Usage } from './pricing'
 import { asList, drop, mutate, peek, put } from './store'
@@ -224,7 +225,7 @@ const row = (who: string, model: string, calls: string, input: string, write: st
 export function ledgerText(l: Ledger, x: LedgerExtras): string {
   const lines = Object.values(l.lines).sort((a, b) => ORDER.indexOf(a.who) - ORDER.indexOf(b.who) || b.usd - a.usd)
   const s = summarize(l)
-  const out = [`${x.title} (since ${l.since.slice(0, 16).replace('T', ' ')})`, row('who', 'model', 'calls', 'input', 'cache write', 'cache read', 'output', 'est. cost')]
+  const out = [`${x.title} (since ${localTime(l.since)})`, row('who', 'model', 'calls', 'input', 'cache write', 'cache read', 'output', 'est. cost')]
   for (const r of lines) {
     const note = CHEAPER.has(r.who) && r.insteadUsd > r.usd ? `  (≈ ${money(r.insteadUsd)} on the parent model)` : priceOf(r.model) ? '' : '  (no list price known)'
     out.push(row(WHO_LABEL[r.who], r.model, fmt(r.calls), fmt(r.input), fmt(r.cacheWrite), fmt(r.cacheRead), fmt(r.output), money(r.usd)) + note)

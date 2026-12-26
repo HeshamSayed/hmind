@@ -24,13 +24,18 @@ export function overlap(a: string, b: string): number {
 
 export const isActive = (a: AgentInfo): boolean => a.status === 'running' || a.status === 'pending' || a.status === 'waiting'
 
-/** Wait until fewer than `cap` agents are active, polling every two seconds, at most `maxWaitMs` (a hook's own time is bounded); returns how long it waited and what is still active. */
-export async function waitForSlot($: EngineInterface, cap: number, maxWaitMs: number): Promise<{ waited: number; active: AgentInfo[] }> {
+/**
+ * Wait until fewer than `cap` agents are active, polling every two seconds, at most `maxWaitMs` (a hook's own time is bounded);
+ * returns how long it waited, what is still active, and how many launches ahead of this one are still starting.
+ * `starting` counts those: launches of one message arrive together, before the engine lists any of them.
+ */
+export async function waitForSlot($: EngineInterface, cap: number, maxWaitMs: number, starting: () => number = () => 0): Promise<{ waited: number; active: AgentInfo[]; starting: number }> {
   const started = await $.clock.now()
   for (;;) {
     const active = (await $.agent.list().catch(() => [] as AgentInfo[])).filter(isActive)
     const waited = (await $.clock.now()) - started
-    if (active.length < cap || waited >= maxWaitMs) return { waited, active }
+    const ahead = starting()
+    if (active.length + ahead < cap || waited >= maxWaitMs) return { waited, active, starting: ahead }
     await $.clock.sleep(2000)
   }
 }

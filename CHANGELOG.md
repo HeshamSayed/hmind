@@ -2,6 +2,28 @@
 
 Release notes for Hmind, a decision-layer plugin for Claude Code.
 
+## 0.8.1
+
+A test for every `/hmind` command, and every function run in a live session (headless and interactive), with the fixes both asked for.
+
+Fixed
+
+- **Agents launched together slipped past the duplicate check and the cap.** Several agents asked for in one message reach Hmind at once, before the engine lists any of them, so two identical ones both started and a burst could pass the cap. Each launch is now known from the moment it arrives: a twin of one still starting is refused (the same words need no judge), and the launches ahead count toward the cap.
+- **A headless session asked the judge about a compaction it could never take.** The engine offers a plugin no compaction under `claude -p` or an SDK host yet. Hmind found that out again at every turn's end, a judge call each time, while its status line promised a compaction. It finds out once now. Boundary compaction itself was checked in an interactive session, where it runs.
+- **`/hmind forget <n>` could remove another project's rule.** The numbers `/hmind rules` shows count every project's rules, and a number the list did not show still removed the rule standing there. Only a rule of this project is removed now.
+- **`/hmind verify off` did nothing where the `autoVerify` setting was on**, while answering that auto-verify was off. What the command says for a project now holds there, on or off, and the setting decides where it said nothing.
+- **A question the judge left out printed as `undefined p=undefined`**, in the `decide` tool's answer and in `/hmind log`. It reads as unanswered now.
+- **Times were printed in UTC with nothing saying so**, in `/hmind usage`, `/hmind log`, `/hmind runs` and `/hmind run`. They follow the machine's clock now.
+- With no plan usage window to read, the budget line said "0% of the none window used". It says that no window was reported. The budget line under `/hmind` could also be a reading from before the session's first figures; it is read when asked.
+- `/hmind` said "0 output trims saving 1K chars" after a report was digested: the characters kept out of the context are counted on their own now.
+- `/hmind log` cut a chosen option's text short mid-word; it now names the choice in a few words.
+- The help line under `/hmind` did not list `budget`.
+
+New
+
+- A command that needs an argument and got none says what it takes (`/hmind run`, `report`, `allow`, `forget`, `right`, `wrong`), and a word `/hmind` does not know says so, in place of printing the stats. `/hmind help` prints the commands. Commands are read whatever their case.
+- 34 tests: every `/hmind` command, the done check with each `doneCheck` setting, auto-verify end to end, a rule learned from an approval, agents routed by kind, the cap and its hold, fork warnings, launches that arrive together, digested output, a refused compaction, the settings that switch a part off, and the `decide` tool with every type of question. 77 in all.
+
 ## 0.8.0
 
 A review of every hook against the engine it runs on, with the fixes checked in a live session as well as in the test kit.

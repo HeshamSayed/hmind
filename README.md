@@ -7,7 +7,7 @@
 <p align="center"><strong>A second brain and an orchestrator for Claude Code.</strong></p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="Version 0.8.0" src="https://img.shields.io/badge/version-0.8.0-4f46e5"></a>
+  <a href="CHANGELOG.md"><img alt="Version 0.8.1" src="https://img.shields.io/badge/version-0.8.1-4f46e5"></a>
   <img alt="Claude Code plugin" src="https://img.shields.io/badge/Claude%20Code-plugin-111827">
   <img alt="macOS, Linux, Windows" src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-0f766e">
   <img alt="Judge accuracy 100% on 90 labeled cases" src="https://img.shields.io/badge/judge%20accuracy-100%25%20on%2090%20cases-15803d">
@@ -126,8 +126,8 @@ The model calls the `orchestrate` tool with a goal, optional conventions, and ta
 When the model launches agents itself, Hmind:
 
 - routes a lookup to `haiku` and a mechanical task to `sonnet`, never above the parent, and warns when a full-context fork is launched for a self-contained task;
-- holds a launch over the agent cap a few seconds for a slot, then refuses it with the list of what is running;
-- refuses an agent whose task duplicates one already running, naming the running agent so the model waits for it instead;
+- holds a launch over the agent cap a few seconds for a slot, then refuses it with the list of what is running, counting the agents of the same message that are still starting;
+- refuses an agent whose task duplicates one already running, naming the running agent so the model waits for it instead, and the second of two launched at once for the same work;
 - digests a long report into status, result, files and open points before it re-enters the parent's context, a background agent's too, keeping the full text in `.hmind/reports/` (`/hmind report <agent>` prints it);
 - keeps an account per agent: model, time, tokens, cost, who launched it.
 
@@ -204,10 +204,11 @@ node --experimental-strip-types eval/claude.mts haiku    # Node 22.6+; plain nod
 | `/hmind log` | The last 15 decisions with ids |
 | `/hmind right <id>`, `/hmind wrong <id>` | Label a decision; accuracy and calibration appear in `/hmind` |
 | `/hmind rules`, `/hmind allow <command>`, `/hmind forget <n>` | The project's learned allow rules |
-| `/hmind verify [on\|off]` | Auto-verify for this project, and the command Hmind recognised |
+| `/hmind verify [on\|off]` | Auto-verify for this project, on or off whatever the `autoVerify` setting says, and the command Hmind recognised |
 | `/hmind budget` | The current budget pressure |
 | `/hmind on`, `/hmind off` | Pause or resume everything |
-| `/hmind reset` | Clear the stats, the decision log, the ledgers and what the session learned (harmless commands, the effort pause) |
+| `/hmind reset` | Clear the stats, the decision log, the ledgers and what the session learned (harmless commands, the effort pause); the rules and the on/off switch stay |
+| `/hmind help` | The list of commands; a word `/hmind` does not know prints it too |
 
 ## Settings
 
@@ -235,7 +236,7 @@ Settings live in Claude Code's config menu under the plugin's name.
 | `routeEffort` | on | Lower effort for trivial prompts and small changes you type; pauses itself where a change of effort rewrites the prompt cache |
 | `subagents` | on | Route and govern the agents the model launches |
 | `doneCheck` | `toast` | `off`, `toast`, or `prompt` the model to verify |
-| `autoVerify` | off | Run the project's test or build command after an unverified done claim (or per project with `/hmind verify on`) |
+| `autoVerify` | off | Run the project's test or build command after an unverified done claim; `/hmind verify on` or `off` decides it for one project |
 | `compactAt` | `55` | Context fill percentage after which a finished task triggers a compaction (0 disables) |
 | `compactAtTokens` | `150000` | The same bar in tokens, whichever comes first: what matters on a model with a million-token window (0 disables) |
 
@@ -257,7 +258,7 @@ tests/            the plugin's test suite, run by Claude Code's own test kit
 
 ```sh
 claude plugin validate .                               # manifest, hooks and the engine's own checks
-claude plugin test .                                   # 43 tests
+claude plugin test .                                   # 77 tests
 node --experimental-strip-types eval/claude.mts haiku  # the judge's accuracy, about two minutes
 ```
 
@@ -279,7 +280,7 @@ node --experimental-strip-types eval/claude.mts haiku  # the judge's accuracy, a
 
 **Does orchestration block the model?** No. The tool answers at once; the run continues in the background and its result arrives as a message. The model is free meanwhile.
 
-**Does it work under `claude -p`?** Yes. A session nobody types into may end with the model's turn, so there the tool tells the model where the run's `result.md` will appear and to wait for it.
+**Does it work under `claude -p`?** Yes. A session nobody types into may end with the model's turn, so there the tool tells the model where the run's `result.md` will appear and to wait for it. Boundary compaction is the one part that needs a session you type into: the engine offers a plugin no compaction in a headless one yet, and Hmind stops asking after the first refusal.
 
 ## License
 

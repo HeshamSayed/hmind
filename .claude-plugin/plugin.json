@@ -1,6 +1,6 @@
 {
   "name": "hmind",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "A second brain and orchestrator for Claude Code: runs plans of subtasks as parallel subagents that share a board, notes and conventions, integrates and verifies the combined work, governs the agents the model launches itself, guards risky commands, trims noisy output while keeping the original within reach, right-sizes effort without costing the prompt cache, catches unverified done claims, compacts a large context when its task is done or before its cache lapses, and keeps a ledger of every model call with its tokens and cost.",
   "license": "MIT",
   "author": {
@@ -137,7 +137,7 @@
     "autoVerify": {
       "type": "boolean",
       "title": "Auto-verify everywhere",
-      "description": "Run the project's test or build command when a turn claims completion without verification (or enable per project with /hmind verify on)",
+      "description": "Run the project's test or build command when a turn claims completion without verification (/hmind verify on or off decides it for one project)",
       "default": false
     },
     "compactAt": {

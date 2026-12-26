@@ -20,7 +20,7 @@ import type { Level } from './budget'
 import { digestReport } from './digest'
 import { ensureIgnored, hmindDir } from './files'
 import type { JudgeConfig } from './judge'
-import { joinPath } from './platform'
+import { joinPath, localTime } from './platform'
 import { fmt, money, rankOf, usdOf } from './pricing'
 import type { Usage } from './pricing'
 import { asList, mutate, peek } from './store'
@@ -639,14 +639,14 @@ export function runText(rec: RunRecord, parentModel: string): string {
 export function runsText(runs: RunRecord[]): string {
   if (runs.length === 0) return 'no orchestrated runs yet. The model starts one by calling the orchestrate tool with a plan.'
   return `last ${runs.length} runs (newest first); /hmind run <id> for the reports\n${runs
-    .map(r => `${r.id}  ${r.at.slice(0, 16).replace('T', ' ')}  ${r.tasks.filter(t => t.status === 'done').length}/${r.tasks.length} done  ${duration(r.ms).padStart(6)}  ${money(r.usd).padStart(7)}  ${r.goal.slice(0, 60)}`)
+    .map(r => `${r.id}  ${localTime(r.at)}  ${r.tasks.filter(t => t.status === 'done').length}/${r.tasks.length} done  ${duration(r.ms).padStart(6)}  ${money(r.usd).padStart(7)}  ${r.goal.slice(0, 60)}`)
     .join('\n')}`
 }
 
 export function runDetail(rec: RunRecord, whole: Map<string, string> = new Map()): string {
   const all = rec.integration ? [...rec.tasks, rec.integration] : rec.tasks
   return [
-    `run ${rec.id}: "${rec.goal}" (${rec.at.slice(0, 16).replace('T', ' ')}, ${duration(rec.ms)}, ${money(rec.usd)}); board: ${rec.dir}`,
+    `run ${rec.id}: "${rec.goal}" (${localTime(rec.at)}, ${duration(rec.ms)}, ${money(rec.usd)}); board: ${rec.dir}`,
     ...all.map(t => `## ${t.id}: ${t.status} on ${t.model}, ${t.attempts} attempt(s), ${duration(t.ms)}, ${money(t.usd)}${t.files.length ? `; files: ${t.files.join(', ')}` : ''}\n${whole.get(t.id) || t.report || t.digest}`),
     consistencyText(rec),
   ].join('\n\n')

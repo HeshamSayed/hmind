@@ -27,6 +27,7 @@ import { keepFile, readKept } from './files'
 import { clearLedgers, ledgerText, loadLedger, noteRequest, openLedger, recordAvoided, recordAvoidedOnce, recordModelCall, resetAvoided, setCacheLifetime, summarize, updateLedger } from './ledger'
 import { ZERO, addUsage, agentNameFor, boardDirFor, deliver, duration, loadRuns, makeLauncher, newMailbox, newRunId, parallelFor, parsePlan, readReports, rememberRun, resultPath, runDetail, runPlan, runText, runsText } from './orchestrate'
 import type { Mailbox, Plan, Progress, RunCtx, Status } from './orchestrate'
+import { localTime } from './platform'
 import { money, rankOf, usdOf } from './pricing'
 import { bumpStats, calibration, clamp, decide, decideOne, defaultConfig, emptyStats, loadStats, markOutcome, recentDecisions, recordAnswers, remember } from './judge'
 import type { Answer, DecisionRecord, JudgeConfig, Question, Stats } from './judge'
@@ -171,6 +172,8 @@ type Shared = {
   typedNext: boolean
   /** the context passed its bar on a turn that left its task open, and the person was told what comes next */
   compactNoted: boolean
+  /** this session's engine offers a plugin no compaction (a headless session, so far): nothing is asked or tried again */
+  compactRefused: boolean
   /** the last main turn, for the question whether its task is finished (asked once, at its end or when the cache is about to lapse) */
   lastTurn?: { prompt: string; answer: string; concluded?: boolean }
   /** the timer that fires shortly before the prompt cache lapses */
@@ -189,6 +192,9 @@ type Shared = {
   mainModel: string
   /** every agent seen this session, by id */
   agents: Map<string, AgentNote>
+  /** launches the model asked for that have not started yet, in the order they arrived: the engine lists none of them */
+  launching: Map<number, { description: string; prompt: string }>
+  launchSeq: number
   /** prompts of the agents the orchestrator itself spawned, while they start */
   ours: Set<string>
   /** orchestrated agents: agent id -> the parent model they would have run on */
@@ -209,6 +215,8 @@ const newId = () => `${Date.now().toString(36)}${Math.random().toString(36).slic
 const normalize = (command: string) => command.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 160)
 const pct = (p: number) => `${Math.round(p * 100)}%`
 const kilo = (n: number) => `${Math.round(n / 1000)}K`
+/** A chosen option in a few words: Hmind's own are written as a name, then what counts as it ("a lookup: search, read or list…"). */
+const brief = (choice: string) => (choice.split(/[:,(]/)[0] ?? choice).trim().slice(0, 48)
 
 /** A judge answer is usable for an automatic action above the confidence threshold. */
 const usable = (a: Answer, sh: Shared): boolean => a.tier !== 'none' && a.confidence >= sh.cfg.confidence
@@ -321,7 +329,16 @@ async function concluded($: EngineInterface, sh: Shared): Promise<boolean> {
 }
 
 async function compactNow($: EngineInterface, sh: Shared, why: string, lapsing: boolean): Promise<boolean> {
-  const r = await $.session.compact({ instructions: KEEP_RULES })
+  let r: Awaited<ReturnType<EngineInterface['session']['compact']>>
+  try {
+    r = await $.session.compact({ instructions: KEEP_RULES })
+  } catch (err) {
+    // An engine that offers a plugin no compaction in this kind of session says so on every call, and so far that is
+    // every session nobody types into (`claude -p`, an SDK host): asking the judge again at each turn's end would buy
+    // nothing. Where a person types, a failure is of the moment, and the next boundary tries again.
+    if (!sh.interactive || /not available/i.test(String(err))) sh.compactRefused = true
+    return false
+  }
   if (r.skip !== undefined) return false
   sh.compactNoted = false
   await bumpStats($, s => {
@@ -338,7 +355,7 @@ async function compactNow($: EngineInterface, sh: Shared, why: string, lapsing: 
 /** The prompt cache is about to lapse and nothing has read it since the turn that armed this: the person has stepped away. */
 async function onCacheLapsing($: EngineInterface, sh: Shared, expiresAt: number): Promise<void> {
   sh.cacheWatch = undefined
-  if (!sh.enabled || sh.runs > 0) return
+  if (!sh.enabled || sh.runs > 0 || sh.compactRefused) return
   const u = await $.session.usage()
   // A request since then moved the expiry: a turn ran, and its own end set the watch again.
   if (!u.promptCache?.isWarm || u.promptCache.expiresAt !== expiresAt || !worthSummarizing(sh, u)) return
@@ -353,6 +370,7 @@ async function atBoundary($: EngineInterface, sh: Shared, u: SessionUsage | unde
   sh.cacheWatch?.cancel()
   sh.cacheWatch = undefined
   sh.mainTurns += 1
+  if (sh.compactRefused) return
   // A session nobody types into may be a single prompt whose process ends with this turn: a summary started
   // now would be cut off and serve nothing. One that goes on to a second turn is a host that stays.
   if (sh.runs > 0 || (!sh.interactive && sh.mainTurns < 2)) return
@@ -375,19 +393,23 @@ async function atBoundary($: EngineInterface, sh: Shared, u: SessionUsage | unde
 // ------------------------------------------------------------ the model's own agents: a cap and a duplicate check
 
 /** Hold a new agent until a slot frees, and refuse one that duplicates an agent already running. Returns the refusal text, if any. */
-async function govern($: EngineInterface, sh: Shared, e: { description: string; prompt: string }): Promise<string | undefined> {
+async function govern($: EngineInterface, sh: Shared, e: { description: string; prompt: string }, seq: number): Promise<string | undefined> {
   const { opt, cfg } = sh
+  // The launches that arrived before this one and have not started: several agents asked for in one message reach
+  // this hook together, each before the engine lists any of the others.
+  const ahead = () => [...sh.launching].filter(([n]) => n < seq).map(([, l]) => l)
   if (opt.agentCap > 0) {
     const cap = opt.budgetMode ? parallelFor(sh.pressure.level, opt.agentCap) : opt.agentCap
-    const { waited, active } = await waitForSlot($, cap, 7000)
-    if (active.length >= cap) {
+    const { waited, active, starting } = await waitForSlot($, cap, 7000, () => ahead().length)
+    if (active.length + starting >= cap) {
       await bumpStats($, s => {
         s.agentsHeld += 1
       })
-      $.ui.toast(`Hmind: refused a new agent, ${active.length} already running (cap ${cap})`)
+      const busy = `${active.length} agents are already running${starting > 0 ? ` and ${starting} more ${starting === 1 ? 'is' : 'are'} starting` : ''}`
+      $.ui.toast(`Hmind: refused a new agent, ${busy} (cap ${cap})`)
       return (
-        `Hmind refused this agent for now: ${active.length} agents are already running (cap ${cap}${sh.pressure.level !== 'normal' ? `, lowered by budget pressure` : ''}): ` +
-        `${active.map(a => `${a.description} (${a.id})`).join('; ')}. Wait for one to finish, then launch it again.`
+        `Hmind refused this agent for now: ${busy} (cap ${cap}${sh.pressure.level !== 'normal' ? `, lowered by budget pressure` : ''}): ` +
+        `${[...active.map(a => `${a.description} (${a.id})`), ...ahead().map(l => `${l.description} (starting)`)].join('; ')}. Wait for one to finish, then launch it again.`
       )
     }
     if (waited > 2500) {
@@ -398,8 +420,33 @@ async function govern($: EngineInterface, sh: Shared, e: { description: string; 
     }
   }
   if (!opt.dedupeAgents) return undefined
-  const active = (await $.agent.list().catch(() => [])).filter(isActive)
   const mine = `${e.description} ${e.prompt.slice(0, 400)}`
+  // A twin launched in the same message is not running yet, so it has no id to name: it is known by its place in the queue.
+  const fold = (text: string) => text.replace(/\s+/g, ' ').trim().toLowerCase()
+  const starting = ahead().find(l => overlap(mine, `${l.description} ${l.prompt.slice(0, 400)}`) >= 0.35)
+  if (starting) {
+    // The same words are the same work, and need no judge to say so.
+    let same = fold(starting.prompt) === fold(e.prompt)
+    if (same) {
+      await bumpStats($, s => {
+        s.agentsDeduped += 1
+      })
+    } else {
+      const a = await decideOne($, cfg, dupState(starting.description, starting.prompt, e.description, e.prompt), [dupQuestion])
+      same = usable(a, sh) && a.p !== undefined && a.p >= 0.85
+      await log($, 'duplicate', e.description, [a], s => {
+        if (same) s.agentsDeduped += 1
+      })
+    }
+    if (same) {
+      $.ui.toast(`Hmind: refused a duplicate agent ("${e.description.slice(0, 40)}" was launched twice at once)`)
+      return (
+        `Hmind refused this agent: another one launched in the same step is already doing this work ("${starting.description}"). ` +
+        'Wait for its result instead of starting a second; if the task really differs, say how in the description and the prompt.'
+      )
+    }
+  }
+  const active = (await $.agent.list().catch(() => [])).filter(isActive)
   const twin = active.map(a => ({ a, note: sh.agents.get(a.id) })).find(({ a, note }) => overlap(mine, `${a.description} ${note?.prompt.slice(0, 400) ?? ''}`) >= 0.35)
   if (!twin) return undefined
   const a = await decideOne($, cfg, dupState(twin.a.description, twin.note?.prompt ?? '', e.description, e.prompt), [dupQuestion])
@@ -474,7 +521,7 @@ async function registerSurface($: EngineInterface, withOrchestrate: boolean): Pr
   await $.command.register({
     name: 'hmind',
     description: 'Hmind: stats, usage and cost by model, decisions, rules, verify, on/off',
-    argumentHint: '[usage|cost|tokens [all]|agents|runs|run <id>|report <agent>|log|rules|budget|verify [on|off]|allow <cmd>|forget <n>|right|wrong <id>|reset|on|off]',
+    argumentHint: '[usage|cost|tokens [all]|agents|runs|run <id>|report <agent>|log|rules|budget|verify [on|off]|allow <cmd>|forget <n>|right|wrong <id>|reset|on|off|help]',
   })
   await $.tool.register({
     name: 'decide',
@@ -565,13 +612,21 @@ function parseQuestions(raw: unknown): Question[] | string {
 function formatAnswers(answers: Answer[]): string {
   return answers
     .map(a => {
+      // A question the judge left out has no answer to print: the model is told so, in place of `undefined`.
+      if (a.tier === 'none') return `${a.id}: unanswered (the judge gave no usable answer; decide this one yourself) confidence=0 tier=none`
       const head = a.type === 'noul' ? `${a.choice} p=${a.p}` : a.type === 'score' ? `score=${a.score}` : `choice=${JSON.stringify(a.choice)}`
       return `${a.id}: ${head} confidence=${a.confidence} tier=${a.tier}${a.why ? ` why=${JSON.stringify(a.why)}` : ''}\n  probabilities=${JSON.stringify(a.probabilities)}`
     })
     .join('\n')
 }
 
-const verifyOnFor = async ($: EngineInterface, sh: Shared): Promise<boolean> => sh.opt.autoVerify || (await peek($, `verify:${sh.root}`, raw => raw === true))
+/** Auto-verify here: what `/hmind verify on|off` said for this project, and the setting where it said nothing. */
+const verifyOnFor = async ($: EngineInterface, sh: Shared): Promise<boolean> => (await peek($, `verify:${sh.root}`, raw => (typeof raw === 'boolean' ? raw : undefined))) ?? sh.opt.autoVerify
+
+/** Budget pressure in words. A session with no plan window to read (an API key, or before the first reading) says so. */
+const budgetText = (p: Pressure): string => (p.window === 'none' ? 'normal: no usage window reported yet' : `${p.level}: ${p.percent}% of the ${p.window} window used`)
+
+const HELP = '/hmind usage [all] | agents | runs | run <id> | report <agent> | log | rules | allow <cmd> | forget <n> | verify [on|off] | budget | right|wrong <id> | reset | on | off'
 
 async function statsText($: EngineInterface, sh: Shared): Promise<string> {
   const s = await loadStats($)
@@ -586,14 +641,14 @@ async function statsText($: EngineInterface, sh: Shared): Promise<string> {
     .map(([model]) => model)
   return [
     `Hmind ${sh.enabled ? 'on' : 'off'}: ${s.decisions} decisions by ${cfg.judgeModel} (${s.unanswered} unanswered), avg ${answered ? `${Math.round(s.claudeMs / answered)} ms` : 'n/a'} each`,
-    `  actions: effort lowered on ${s.effortLowered} turns, ${s.trims} output trims saving ${kilo(s.trimmedChars)} chars (${s.digests} digests, ${s.trimRegrets} regretted, ${s.outputsKept} originals kept in .hmind), ${s.denies} shell refusals (${s.refusedOutright} with no judge, ${s.rulesApplied} allowed by rule, ${s.gateCached} passed on an earlier verdict), ${s.unverifiedClaims} unverified done claims, ${s.verifications} verification runs (${s.verificationsFailed} failed), ${s.compactions} boundary compactions (${s.compactionsCold} before the prompt cache lapsed), ${s.subagentsRouted} subagents routed cheaper, ${s.forkWarnings} fork warnings, ${s.orchestrations} orchestrated runs (${s.runsCapped} stopped at a budget), ${s.agentsHeld} agents held for a slot, ${s.agentsDeduped} duplicate agents refused, ${s.reportsDigested} agent reports digested, ${s.handbacksDropped} hand-backs absorbed`,
+    `  actions: effort lowered on ${s.effortLowered} turns, ${s.trims} output trims (${s.digests} digests, ${s.trimRegrets} regretted, ${s.outputsKept} originals kept in .hmind), ${s.denies} shell refusals (${s.refusedOutright} with no judge, ${s.rulesApplied} allowed by rule, ${s.gateCached} passed on an earlier verdict), ${s.unverifiedClaims} unverified done claims, ${s.verifications} verification runs (${s.verificationsFailed} failed), ${s.compactions} boundary compactions (${s.compactionsCold} before the prompt cache lapsed), ${s.subagentsRouted} subagents routed cheaper, ${s.forkWarnings} fork warnings, ${s.orchestrations} orchestrated runs (${s.runsCapped} stopped at a budget), ${s.agentsHeld} agents held for a slot, ${s.agentsDeduped} duplicate agents refused, ${s.reportsDigested} agent reports digested, ${s.handbacksDropped} hand-backs absorbed; ${kilo(s.trimmedChars)} chars kept out of the context by trims and digests`,
     `  labels: ${c.labeled} labeled decisions, accuracy ${pct(c.accuracy)}, calibration error ${c.ece}`,
-    `  budget: ${sh.opt.budgetMode ? describePressure(sh.pressure) || `normal (${sh.pressure.percent}% of the ${sh.pressure.window} window)` : 'budget mode off'}`,
+    `  budget: ${sh.opt.budgetMode ? budgetText(sh.pressure) : 'budget mode off'}`,
     `  usage this session: Claude ${money(u.claudeUsd)}${u.mainModel ? ` (${u.mainModel}, ${u.requests} requests)` : ''}, Hmind's own calls ${money(u.ownUsd)}, est. ${money(u.savedUsd)} saved at list prices; /hmind usage for the breakdown by model`,
     `  rules: ${sh.rules.filter(r => r.root === sh.root).length} learned for this project; auto-verify ${verifyOn ? 'on' : 'off'} here`,
     ...(paused.length ? [`  effort routing paused on ${paused.join(', ')}: a change of effort rewrites the prompt cache there (/hmind reset clears this)`] : []),
     `  judge: ${cfg.judgeModel}, confidence threshold ${cfg.confidence}`,
-    '  /hmind usage [all] | agents | runs | run <id> | report <agent> | log | rules | allow <cmd> | forget <n> | verify on|off | right|wrong <id> | reset | on | off',
+    `  ${HELP}`,
   ].join('\n')
 }
 
@@ -602,8 +657,8 @@ async function logText($: EngineInterface): Promise<string> {
   if (recent.length === 0) return 'no decisions yet.'
   const rows = recent.map(r => {
     const a = r.answers[0]
-    const head = a ? (a.type === 'noul' ? `${a.choice} p=${a.p}` : a.type === 'score' ? `score=${a.score}` : `${a.choice ?? '?'}`.slice(0, 40)) : '?'
-    return `${r.id}  ${r.at.slice(11, 19)}  ${r.kind.padEnd(10)} ${head} (${a?.tier ?? 'none'} ${a ? pct(a.confidence) : ''})${r.outcome ? ` [${r.outcome}]` : ''}  ${r.summary.replace(/\s+/g, ' ').slice(0, 60)}`
+    const head = !a ? '?' : a.tier === 'none' ? 'unanswered' : a.type === 'noul' ? `${a.choice} p=${a.p}` : a.type === 'score' ? `score=${a.score}` : brief(a.choice ?? '?')
+    return `${r.id}  ${localTime(r.at, true).slice(11)}  ${r.kind.padEnd(10)} ${head} (${a?.tier ?? 'none'} ${a ? pct(a.confidence) : ''})${r.outcome ? ` [${r.outcome}]` : ''}  ${r.summary.replace(/\s+/g, ' ').slice(0, 60)}`
   })
   return `last ${recent.length} decisions (newest first); label one with /hmind right|wrong <id>\n${rows.join('\n')}`
 }
@@ -684,6 +739,7 @@ export const register: Register = (on, options) => {
     verifyPrompted: false,
     typedNext: false,
     compactNoted: false,
+    compactRefused: false,
     mainTurns: 0,
     effortGuard: {},
     lastRouted: false,
@@ -691,6 +747,8 @@ export const register: Register = (on, options) => {
     steps: new Map(),
     mainModel: '',
     agents: new Map(),
+    launching: new Map(),
+    launchSeq: 0,
     ours: new Set(),
     orchestrated: new Map(),
     runs: 0,
@@ -964,8 +1022,16 @@ export const register: Register = (on, options) => {
     const governed = sh.enabled && opt.subagents && e.parentAgentId === undefined && e.resume === undefined && e.isTeammate !== true && e.workflow === undefined
     let spawn = e
     let rerouted = false
-    if (governed) {
-      const refused = await govern($, sh, e)
+    if (!governed) {
+      const r = await next(e)
+      if (r.agentId !== undefined && e.resume === undefined) await note(r.agentId, r.model, false)
+      return r
+    }
+    // Known from the moment it arrives, before anything is awaited: the launches of one message are told apart by this order.
+    const seq = (sh.launchSeq += 1)
+    sh.launching.set(seq, { description: e.description, prompt: e.prompt })
+    try {
+      const refused = await govern($, sh, e, seq)
       if (refused) return { deny: refused }
       if (e.subagentType === 'fork') {
         const state = spawnState(e.subagentType, e.description, e.prompt)
@@ -989,13 +1055,16 @@ export const register: Register = (on, options) => {
           spawn = { ...e, model: target }
         }
       }
+      const r = await next(spawn)
+      if (r.agentId !== undefined) {
+        await note(r.agentId, r.model, false)
+        if (rerouted) sh.routed.set(r.agentId, e.parentModel)
+      }
+      return r
+    } finally {
+      // Started or refused: from here the engine's own list speaks for it.
+      sh.launching.delete(seq)
     }
-    const r = await next(spawn)
-    if (r.agentId !== undefined && e.resume === undefined) {
-      await note(r.agentId, r.model, false)
-      if (rerouted) sh.routed.set(r.agentId, e.parentModel)
-    }
-    return r
   }).catch(($, e, next) => next(e))
 
   // ------------------------------------------------------------ agents' reports: Hmind's own absorbed, long ones digested
@@ -1241,8 +1310,13 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'hmind' }, async ($, e) => {
     const args = String((e as { args?: unknown }).args ?? '').trim()
-    const [verb, ...restWords] = args.split(/\s+/)
+    const [first = '', ...restWords] = args.split(/\s+/)
+    // `/hmind Usage ALL` is `/hmind usage all`; what follows a verb keeps its case (a command to allow, an id).
+    const verb = first.toLowerCase()
     const rest = restWords.join(' ')
+    const word = rest.toLowerCase()
+    // A command that needs an argument and got none says so: printing the stats instead reads as if it had worked.
+    const needs = (what: string, where: string) => ({ text: `usage: /hmind ${verb} <${what}>; ${where}` })
     // What the hooks wrote a moment ago is in what this prints.
     await settled().catch(() => undefined)
     if (verb === 'on' || verb === 'off') {
@@ -1263,24 +1337,27 @@ export const register: Register = (on, options) => {
       return { text: 'Hmind stats and usage ledgers cleared.' }
     }
     if (verb === 'usage' || verb === 'cost' || verb === 'tokens') {
-      const all = rest === 'all'
+      const all = word === 'all'
       const led = await loadLedger($, all ? 'all' : 'session')
       const cli = all ? undefined : (await $.session.usage().catch(() => undefined))?.cost?.usd
       return { text: ledgerText(led, { title: all ? 'Hmind usage, all sessions' : 'Hmind usage, this session', cliUsd: cli }) }
     }
-    if ((verb === 'right' || verb === 'wrong') && rest) {
+    if (verb === 'right' || verb === 'wrong') {
+      if (!rest) return needs('id', '/hmind log lists the decisions with their ids.')
       const ok = await markOutcome($, rest, verb)
       return { text: ok ? `decision ${rest} marked ${verb}.` : `no decision ${rest} in the log.` }
     }
     if (verb === 'log') return { text: await logText($) }
     if (verb === 'agents') return { text: agentsText(await $.agent.list().catch(() => []), sh.agents, await $.clock.now()) }
     if (verb === 'runs') return { text: `${liveText(sh)}${runsText(await loadRuns($))}` }
-    if (verb === 'run' && rest) {
+    if (verb === 'run') {
+      if (!rest) return needs('id', '/hmind runs lists the runs.')
       const rec = (await loadRuns($)).find(r => r.id === rest)
       if (!rec && sh.live?.id === rest) return { text: `${liveText(sh)}board: ${boardDirFor(sh.root, rest)}` }
       return { text: rec ? runDetail(rec, await readReports($, rec).catch(() => new Map<string, string>())) : `no run ${rest}; /hmind runs lists them.` }
     }
-    if (verb === 'report' && rest) {
+    if (verb === 'report') {
+      if (!rest) return needs('agent', '/hmind agents lists the agents with their ids.')
       const full = await readKept($, sh.root, 'reports', `${rest}.md`)
       return { text: full ?? `no report kept for agent ${rest}: only the reports Hmind digested are kept, in .hmind/reports under the project, the newest 40.` }
     }
@@ -1289,28 +1366,38 @@ export const register: Register = (on, options) => {
       if (mine.length === 0) return { text: 'no learned rules for this project. Add one with /hmind allow <command>.' }
       return { text: `allow rules for ${sh.root}:\n${mine.map(({ r, i }) => `  ${i}  ${r.via.padEnd(8)} ${r.example}`).join('\n')}\nRemove one with /hmind forget <n>.` }
     }
-    if (verb === 'allow' && rest) {
+    if (verb === 'allow') {
+      if (!rest) return needs('command', 'the command as the shell would get it.')
       sh.rules = await addRule($, sh.rules, { template: templateOf(rest), root: sh.root, at: new Date().toISOString(), via: 'manual', example: rest.slice(0, 200) })
       return { text: `commands shaped like \`${rest}\` are allowed in this project without judging.` }
     }
-    if (verb === 'forget' && rest) {
-      const i = Number(rest)
-      if (!Number.isInteger(i) || !sh.rules[i]) return { text: `no rule ${rest}.` }
+    if (verb === 'forget') {
+      if (!rest) return needs('n', "/hmind rules lists this project's rules with their numbers.")
+      const i = /^\d+$/.test(rest) ? Number(rest) : -1
+      // Only a rule `/hmind rules` shows here: the list is every project's, and a number from another project's rule removes nothing.
+      if (sh.rules[i]?.root !== sh.root) return { text: `no rule ${rest} in this project; /hmind rules lists them.` }
       sh.rules = await removeRule($, sh.rules, i)
       return { text: `rule ${i} removed.` }
     }
     if (verb === 'verify') {
-      if (rest === 'on' || rest === 'off') {
-        await put($, `verify:${sh.root}`, rest === 'on')
-        return { text: `auto-verify ${rest} for this project${rest === 'on' ? `; command: ${(await detectVerifyCommand($, sh.root)) ?? 'none recognised yet'}` : ''}.` }
+      if (word === 'on' || word === 'off') {
+        await put($, `verify:${sh.root}`, word === 'on')
+        return { text: `auto-verify ${word} for this project${word === 'on' ? `; command: ${(await detectVerifyCommand($, sh.root)) ?? 'none recognised yet'}` : ''}.` }
       }
       const cmd = await detectVerifyCommand($, sh.root)
       return { text: `auto-verify is ${(await verifyOnFor($, sh)) ? 'on' : 'off'} here; recognised command: ${cmd ?? 'none'}. Toggle with /hmind verify on|off.` }
     }
     if (verb === 'budget') {
       sh.pressure = await readPressure($)
-      return { text: `${describePressure(sh.pressure) || `budget normal: ${sh.pressure.percent}% of the ${sh.pressure.window} window used`}; mode ${opt.budgetMode ? 'on' : 'off'}.` }
+      return { text: `budget ${budgetText(sh.pressure)}; mode ${opt.budgetMode ? 'on' : 'off'}.` }
     }
-    return { text: await statsText($, sh) }
+    if (verb === 'help') return { text: HELP }
+    if (verb === '' || verb === 'stats' || verb === 'status') {
+      // The budget line is this moment's reading: the one a turn took at its first request may predate the session's first figures.
+      if (opt.budgetMode) sh.pressure = await readPressure($)
+      return { text: await statsText($, sh) }
+    }
+    // A typo that printed the stats would look like an answer.
+    return { text: `unknown command "${first.slice(0, 40)}".\n${HELP}` }
   })
 }
